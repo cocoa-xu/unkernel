@@ -138,6 +138,10 @@ export interface DiskSnapshotState {
 	gen: number;
 	/** What changes when another program writes the disk (a file's size and mtime), if known. */
 	stamp?: string;
+	/** Unmounted writable disk slot in a preboot snapshot: any writable disk of matching `size` may adopt it on restore. */
+	adopt?: boolean;
+	/** Expected byte size when `adopt` is true. */
+	size?: number;
 	/**
 	 * A forkable CowDisk's changed blocks (forkDisks): block index ->
 	 * Uint8Array(4096), or an empty array for a block that reads as zeros.
@@ -1856,10 +1860,12 @@ export class BaseDisk implements BlockDevice {
 	size: number;
 	readonly readOnly = true;
 	readonly flags = F_RO;
+	#sha256?: string;
 
-	constructor(base: DiskBase) {
+	constructor(base: DiskBase, { sha256 }: { sha256?: string } = {}) {
 		this.base = base;
 		this.size = Math.floor(base.size / 512) * 512;
+		this.#sha256 = sha256?.toLowerCase();
 	}
 
 	/** The base's fetch counters (an HttpBase's, see HttpBaseStats), if it keeps any. */
@@ -1878,6 +1884,14 @@ export class BaseDisk implements BlockDevice {
 	}
 
 	snapshotState(): DiskSnapshotState {
+		if (this.#sha256) {
+			return {
+				name: this.base.identity || this.#sha256,
+				identity: `ro-sha256 size=${this.size}`,
+				gen: 0,
+				stamp: `sha256=${this.#sha256}`,
+			};
+		}
 		if (!this.base.identity) throw new Error("its base image has no identity to check on restore");
 		return { name: this.base.identity, identity: `base ${this.base.identity}`, gen: 0 };
 	}

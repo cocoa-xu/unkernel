@@ -24,7 +24,7 @@
 import { DirectBlocks, type DirectDisk, type DirectReader, type DirectReadSpec } from "./block.ts";
 import { ConsoleRing, type ConsoleBatch, type ConsoleFull } from "./console-ring.ts";
 import { JitHost } from "./jit.ts";
-import { ERRNO, STACK_DROPPED, dropStack, never, stackDropped, yieldToEventLoop } from "./wasi.ts";
+import { ERRNO, STACK_DROPPED, clampMonotonicNs, dropStack, never, stackDropped, yieldToEventLoop } from "./wasi.ts";
 import { errorText } from "./output.ts";
 
 /**
@@ -215,6 +215,7 @@ const IPI_STOP = 1 << 26;
 /** Run CPU `init.cpu` on this thread until the session ends (the owner terminates the thread). */
 export async function runCpu(init: CpuInit, port: CpuPort, hooks: CpuHooks = {}): Promise<void> {
 	const { cpu, memory, module, clock } = init;
+	const monoHigh = clock && clock.buffer.byteLength >= 16 ? new BigInt64Array(clock.buffer, 8, 1) : null;
 	const i32 = new Int32Array(memory.buffer);
 	// The session ends here: stop CPU 0 (the stop IPI, which the kernel
 	// takes even while spinning with interrupts off), which may wait for
@@ -268,10 +269,14 @@ export async function runCpu(init: CpuInit, port: CpuPort, hooks: CpuHooks = {})
 				return ERRNO.SUCCESS;
 			}
 			if (id > CLOCK_THREAD_CPUTIME) return ERRNO.INVAL;
-			const ns = Math.round((performance.timeOrigin + performance.now() - (clock ? clock[0]! : init.epochMs)) * 1e6);
+			const rawNs = Math.round((performance.timeOrigin + performance.now() - (clock ? clock[0]! : init.epochMs)) * 1e6);
 			const v = dv();
-			v.setUint32(time, ns >>> 0, true);
-			v.setUint32(time + 4, Math.floor(ns / 4294967296), true);
+			if (monoHigh) {
+				v.setBigUint64(time, clampMonotonicNs(rawNs, monoHigh), true);
+			} else {
+				v.setUint32(time, rawNs >>> 0, true);
+				v.setUint32(time + 4, Math.floor(rawNs / 4294967296), true);
+			}
 			return ERRNO.SUCCESS;
 		},
 		random_get(buf: number, len: number): number {

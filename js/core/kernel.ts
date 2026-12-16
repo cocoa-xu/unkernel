@@ -651,8 +651,13 @@ export class Kernel {
 	/** clockEpoch, made on first use (a CPU thread). */
 	sharedClock(): Float64Array {
 		if (!this.clockEpoch) {
-			this.clockEpoch = new Float64Array(new SharedArrayBuffer(8));
+			const sab = new SharedArrayBuffer(16);
+			this.clockEpoch = new Float64Array(sab, 0, 1);
 			this.clockEpoch[0] = performance.timeOrigin - this.wasi.monoOffset;
+			const high = new BigInt64Array(sab, 8, 1);
+			const initNs = Math.max(this.wasi.lastMonoNs, Math.round((performance.now() + this.wasi.monoOffset) * 1e6));
+			Atomics.store(high, 0, BigInt(initNs > 0 ? initNs : 0));
+			this.wasi.monoHigh = high;
 		}
 		return this.clockEpoch;
 	}
@@ -1062,6 +1067,7 @@ export class Kernel {
 		this.dv().setUint32(this.irqAddr!, resized ? 1 << IRQ_CONSOLE : 0, true);
 		if (!this.consoleSize) this.consoleSize = s.consoleSize;
 		this.wasi.monoOffset = s.monotonicMs - performance.now();
+		this.wasi.lastMonoNs = Math.max(0, Math.round(s.monotonicMs * 1e6));
 		this.restoreDevices(s.devices ?? {});
 	}
 

@@ -176,6 +176,23 @@ export interface WasiHostOptions {
 	files?: Record<string, Uint8Array>;
 }
 
+/**
+ * Clamp a guest monotonic timestamp (ns) against a shared atomic high-water mark
+ * across all vCPU workers so per-worker performance.timeOrigin / performance.now()
+ * skew or coarsening (e.g. Safari/WebKit) can never make CLOCK_MONOTONIC step backwards.
+ */
+export function clampMonotonicNs(rawNs: number, sharedHigh: BigInt64Array | null): bigint {
+	const cand = BigInt(rawNs > 0 ? rawNs : 0);
+	if (!sharedHigh) return cand;
+	let prev = Atomics.load(sharedHigh, 0);
+	while (cand > prev) {
+		const old = Atomics.compareExchange(sharedHigh, 0, prev, cand);
+		if (old === prev) return cand;
+		prev = old;
+	}
+	return prev;
+}
+
 export class WasiHost {
 	k: Kernel;
 	args: Uint8Array[];
@@ -190,6 +207,10 @@ export class WasiHost {
 	 * restored snapshot continues from the value it was saved at.
 	 */
 	monoOffset = 0;
+	/** Per-host monotonic floor (ns) for single-CPU mode. */
+	lastMonoNs = 0;
+	/** Shared atomic monotonic floor (ns) across all SMP vCPU threads, wired by Kernel.sharedClock(). */
+	monoHigh: BigInt64Array | null = null;
 
 	/**
 	 * @param k  console input/output, idle wake-ups, exit
@@ -211,11 +232,18 @@ export class WasiHost {
 
 	/** The guest's monotonic clock (ms). */
 	monotonicMs(): number {
-		return performance.now() + this.monoOffset;
+		const rawNs = Math.round((performance.now() + this.monoOffset) * 1e6);
+		if (this.monoHigh) return Number(clampMonotonicNs(rawNs, this.monoHigh)) / 1e6;
+		const clamped = rawNs > this.lastMonoNs ? (this.lastMonoNs = rawNs) : this.lastMonoNs;
+		return clamped / 1e6;
 	}
 
 	clockNs(id: number): bigint {
-		return id === CLOCK_REALTIME ? realtimeNs() : BigInt(Math.round(this.monotonicMs() * 1e6));
+		if (id === CLOCK_REALTIME) return realtimeNs();
+		const rawNs = Math.round((performance.now() + this.monoOffset) * 1e6);
+		if (this.monoHigh) return clampMonotonicNs(rawNs, this.monoHigh);
+		const clamped = rawNs > this.lastMonoNs ? (this.lastMonoNs = rawNs) : this.lastMonoNs;
+		return BigInt(clamped);
 	}
 
 	/** Views of the kernel's memory, rebuilt only if it grew (the old buffer is then detached). */
@@ -380,9 +408,15 @@ export class WasiHost {
 				// Worker mode's shared transport looks for input and frame requests here.
 				const p = k.poller;
 				if (p !== null) p.poll();
-				const ns = Math.round((performance.now() + w.monoOffset) * 1e6);
-				dv.setUint32(time, ns >>> 0, true);
-				dv.setUint32(time + 4, Math.floor(ns / 4294967296), true);
+				let ns = Math.round((performance.now() + w.monoOffset) * 1e6);
+				if (w.monoHigh) {
+					dv.setBigUint64(time, clampMonotonicNs(ns, w.monoHigh), true);
+				} else {
+					if (ns < w.lastMonoNs) ns = w.lastMonoNs;
+					else w.lastMonoNs = ns;
+					dv.setUint32(time, ns >>> 0, true);
+					dv.setUint32(time + 4, Math.floor(ns / 4294967296), true);
+				}
 				return ERRNO.SUCCESS;
 			},
 			random_get(buf: number, len: number): number {

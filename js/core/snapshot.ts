@@ -277,6 +277,12 @@ export function snapshotDiskMismatch(saved: DiskSnapshotState[], disks: BlockDev
 		if (!s) return `disk ${diskName(i)} was not in the snapshot: it has ${saved.length} disk(s), ${disks.length} given`;
 		if (typeof d.snapshotState !== "function") return `disk ${diskName(i)} cannot be checked against the snapshot (no snapshotState)`;
 		const writable = !isReadOnlyDisk(d);
+		if (s.adopt) {
+			if (!writable) return `disk ${diskName(i)} (${s.name}) must be writable to restore an adoptable snapshot slot`;
+			if (s.size !== undefined && d.size !== s.size)
+				return `disk ${diskName(i)} (${s.name}) size ${d.size} does not match snapshot slot size ${s.size}`;
+			continue;
+		}
 		if (s.overlay !== undefined && (!(d instanceof CowDisk) || !writable))
 			return `disk ${diskName(i)} (${s.name}) needs a writable in-memory CowDisk to restore its overlay`;
 		if (fork && s.overlay === undefined && writable)

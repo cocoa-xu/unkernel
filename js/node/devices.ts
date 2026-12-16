@@ -11,7 +11,7 @@ import { directBackend } from "./net.ts";
 export const nodeDevices: DeviceRegistry = extendDevices(coreDevices, {
 	disks: {
 		file: (spec: FileDiskSpec, ctx: DeviceContext) =>
-			spec.snapshot && !spec.readOnly ? new FileCowDisk(spec.path, ctx.log) : new FileDisk(spec.path, { readOnly: spec.readOnly }),
+			spec.snapshot && !spec.readOnly ? new FileCowDisk(spec.path, ctx.log) : new FileDisk(spec.path, { readOnly: spec.readOnly, sha256: spec.sha256 }),
 	},
 	backends: {
 		direct: () => directBackend(),

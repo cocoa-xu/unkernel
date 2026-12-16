@@ -60,10 +60,12 @@ export class FileDisk implements BlockDevice {
 	gen = 0;
 	uid?: string;
 	#sealed = true;
+	#sha256?: string;
 
-	constructor(path: string, { readOnly = false }: { readOnly?: boolean } = {}) {
+	constructor(path: string, { readOnly = false, sha256 }: { readOnly?: boolean; sha256?: string } = {}) {
 		this.path = path;
 		this.readOnly = readOnly;
+		this.#sha256 = sha256?.toLowerCase();
 		this.fd = fs.openSync(path, readOnly ? "r" : "r+");
 		this.size = sectors(fs.fstatSync(this.fd).size);
 		this.flags = F_FLUSH;
@@ -95,6 +97,9 @@ export class FileDisk implements BlockDevice {
 	}
 
 	snapshotState(): DiskSnapshotState {
+		if (this.readOnly && this.#sha256) {
+			return { name: this.path, identity: `ro-sha256 size=${this.size}`, gen: 0, stamp: `sha256=${this.#sha256}` };
+		}
 		const stamp = fileStamp(this.fd);
 		if (this.readOnly) return { name: this.path, identity: `file-ro size=${this.size}`, gen: 0, stamp };
 		return { name: this.path, identity: `file uid=${this.uid ?? "-"} size=${this.size}`, gen: this.gen, stamp };

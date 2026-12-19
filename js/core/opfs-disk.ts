@@ -211,7 +211,7 @@ function decodeSlot(s: Uint8Array): OpfsHeader | null {
 	if (crc32(json) !== dv.getUint32(12, true)) return null;
 	try {
 		const h = JSON.parse(new TextDecoder().decode(json)) as OpfsHeader;
-		if (h?.v !== 1 || !Number.isSafeInteger(h.seq) || typeof h.identity !== "string" || !Number.isSafeInteger(h.size) || h.size <= 0 || h.size % BLOCK ||
+		if (h?.v !== 1 || !Number.isSafeInteger(h.seq) || typeof h.identity !== "string" || !Number.isSafeInteger(h.size) || h.size <= 0 || h.size % 512 ||
 			!Number.isSafeInteger(h.extent) || h.extent <= 0 || h.extent % BLOCK || typeof h.uid !== "string" || !Number.isSafeInteger(h.gen)) return null;
 		return h;
 	} catch {

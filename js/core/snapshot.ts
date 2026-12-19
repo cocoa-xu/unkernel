@@ -430,6 +430,11 @@ const MAGIC_V3 = "KWSNAP3\n";
 const MAGIC_LEN = 8;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
+/** TextDecoder.decode() rejects SharedArrayBuffer-backed views per WHATWG Encoding spec. */
+const decodeUtf8 = (b: Uint8Array): string =>
+	decoder.decode(b.buffer instanceof ArrayBuffer ? b : b.slice());
+/** Maximum monotonicMs whose nanosecond conversion (`Math.round(ms * 1e6)`) stays within MAX_SAFE_INTEGER. */
+const MAX_MONOTONIC_MS = Math.floor(Number.MAX_SAFE_INTEGER / 1e6);
 
 function isZeroChunk(mem: Uint8Array, off: number): boolean {
 	const words = new Int32Array(mem.buffer, mem.byteOffset + off, CHUNK / 4);
@@ -747,7 +752,7 @@ function parseHeaderJson(magic: string, headerBytes: Uint8Array): SnapshotHeader
 	if (magic !== MAGIC && magic !== MAGIC_V3) throw new Error("not an unkernel snapshot");
 	let raw: unknown;
 	try {
-		raw = JSON.parse(decoder.decode(headerBytes));
+		raw = JSON.parse(decodeUtf8(headerBytes));
 	} catch (e) {
 		throw new Error(`snapshot: invalid header JSON: ${(e as Error).message}`, { cause: e });
 	}
@@ -772,7 +777,7 @@ function parseHeaderJson(magic: string, headerBytes: Uint8Array): SnapshotHeader
 			throw new Error(`snapshot: invalid cpus ${String(h.cpus)}`);
 		cpus = h.cpus;
 	}
-	if (h.monotonicMs !== undefined && (typeof h.monotonicMs !== "number" || !Number.isFinite(h.monotonicMs) || h.monotonicMs < 0))
+	if (h.monotonicMs !== undefined && (typeof h.monotonicMs !== "number" || !Number.isFinite(h.monotonicMs) || h.monotonicMs < 0 || h.monotonicMs > MAX_MONOTONIC_MS))
 		throw new Error(`snapshot: invalid monotonicMs ${String(h.monotonicMs)}`);
 	const monotonicMs = typeof h.monotonicMs === "number" ? h.monotonicMs : 0;
 	const consoleSize = typeof h.consoleSize === "number" && Number.isInteger(h.consoleSize) && h.consoleSize >= 0 ? h.consoleSize : 0;
@@ -868,7 +873,7 @@ function parseHeaderJson(magic: string, headerBytes: Uint8Array): SnapshotHeader
  */
 export function parseSnapshotHeader(bytes: Uint8Array): SnapshotHeader {
 	if (bytes.byteLength < MAGIC_LEN + 4) throw new Error("not an unkernel snapshot");
-	const magic = decoder.decode(bytes.subarray(0, MAGIC_LEN));
+	const magic = decodeUtf8(bytes.subarray(0, MAGIC_LEN));
 	if (magic !== MAGIC && magic !== MAGIC_V3) throw new Error("not an unkernel snapshot");
 	const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 	const hlen = dv.getUint32(MAGIC_LEN, true);
@@ -973,7 +978,7 @@ class SyncFileCursor implements SnapshotCursor {
 		const want = Math.min(this.#slab.byteLength, remain);
 		const view = want === this.#slab.byteLength ? this.#slab : this.#slab.subarray(0, want);
 		const raw = this.#file.read(view, { at: this.#filePos });
-		if (raw <= 0) return 0;
+		if (!(raw > 0)) return 0;
 		const n = Math.min(raw, want);
 		this.#filePos += n;
 		this.#bufPos = 0;
@@ -1282,7 +1287,12 @@ export async function openSnapshotSource(source: SnapshotSource, opts: OpenSnaps
 				throw new Error(`snapshot: GET ${source.url} -> HTTP ${r.status}`);
 			}
 			if (r.body) {
-				cursor = new StreamCursor(r.body.getReader(), sha256);
+				try {
+					cursor = new StreamCursor(r.body.getReader(), sha256);
+				} catch (e) {
+					try { await r.body.cancel(); } catch {}
+					throw e;
+				}
 			} else {
 				cursor = new BytesCursor(new Uint8Array(await r.arrayBuffer()), sha256);
 			}
@@ -1323,7 +1333,7 @@ export async function openSnapshotSource(source: SnapshotSource, opts: OpenSnaps
 	try {
 		const lead = new Uint8Array(MAGIC_LEN + 4);
 		await cursor.readExactInto(lead, 0, lead.length, opts.signal);
-		const magic = decoder.decode(lead.subarray(0, MAGIC_LEN));
+		const magic = decodeUtf8(lead.subarray(0, MAGIC_LEN));
 		if (magic !== MAGIC && magic !== MAGIC_V3) throw new Error("not an unkernel snapshot");
 		const hlen = new DataView(lead.buffer).getUint32(MAGIC_LEN, true);
 		if (hlen < 2 || hlen > MAX_HEADER_BYTES) throw new Error("snapshot: invalid header length");
@@ -1572,16 +1582,16 @@ function encodeSnapshotV3(
 	overlayBytes: number,
 ): Uint8Array {
 	const known = usedOf(mem);
-	const words = new Int32Array(mem.buffer, mem.byteOffset, mem.byteLength >>> 2);
-	const WORDS_PER_PAGE = PAGE >>> 2;
+	const WORDS_PER_PAGE = PAGE / 4;
+	const WORDS_PER_CHUNK = CHUNK / 4;
 	const pages: number[] = [];
 	const totalChunks = mem.byteLength / CHUNK;
 	for (let c = 0; c < totalChunks; c++) {
 		if (known && known[c] === 0) continue;
+		const words = new Int32Array(mem.buffer, mem.byteOffset + c * CHUNK, WORDS_PER_CHUNK);
 		const basePg = c * 16;
 		for (let i = 0; i < 16; i++) {
-			const pg = basePg + i;
-			const start = pg * WORDS_PER_PAGE;
+			const start = i * WORDS_PER_PAGE;
 			const end = start + WORDS_PER_PAGE;
 			let nz = false;
 			for (let w = start; w < end; w += 8) {
@@ -1590,7 +1600,7 @@ function encodeSnapshotV3(
 					break;
 				}
 			}
-			if (nz) pages.push(pg);
+			if (nz) pages.push(basePg + i);
 		}
 	}
 
@@ -1629,7 +1639,7 @@ function encodeSnapshotV3(
 	// LZ4 batched blocks (up to 16 non-zero 4 KiB pages = 64 KiB per block)
 	const batchSrc = new Uint8Array(LZ4_MAX_BLOCK_BYTES);
 	const batchDst = new Uint8Array(LZ4_MAX_BLOCK_BYTES);
-	const blocks: Array<{ pageIdxs: number[]; payload: Uint8Array; raw: boolean }> = [];
+	const blocks: Array<{ pageIdxs: number[]; payload: Uint8Array | null }> = [];
 	let payloadBytes = 0;
 
 	for (let i = 0; i < pages.length; i += LZ4_BLOCK_PAGES) {
@@ -1644,11 +1654,10 @@ function encodeSnapshotV3(
 		// Strict < ulen cap ensures storedLen === ulen unambiguously denotes raw storage.
 		const n = lz4CompressBlock(batchSrc.subarray(0, ulen), batchDst.subarray(0, ulen - 1));
 		if (n > 0 && n < ulen) {
-			const payload = batchDst.slice(0, n);
-			blocks.push({ pageIdxs, payload, raw: false });
+			blocks.push({ pageIdxs, payload: batchDst.slice(0, n) });
 			payloadBytes += 2 + cnt * 4 + 4 + n;
 		} else {
-			blocks.push({ pageIdxs, payload: batchSrc.slice(0, ulen), raw: true });
+			blocks.push({ pageIdxs, payload: null });
 			payloadBytes += 2 + cnt * 4 + 4 + ulen;
 		}
 	}
@@ -1678,10 +1687,19 @@ function encodeSnapshotV3(
 			dv.setUint32(p, pg, true);
 			p += 4;
 		}
-		dv.setUint32(p, blk.payload.byteLength, true);
-		p += 4;
-		out.set(blk.payload, p);
-		p += blk.payload.byteLength;
+		if (blk.payload) {
+			dv.setUint32(p, blk.payload.byteLength, true);
+			p += 4;
+			out.set(blk.payload, p);
+			p += blk.payload.byteLength;
+		} else {
+			dv.setUint32(p, blk.pageIdxs.length * PAGE, true);
+			p += 4;
+			for (const pg of blk.pageIdxs) {
+				out.set(mem.subarray(pg * PAGE, (pg + 1) * PAGE), p);
+				p += PAGE;
+			}
+		}
 	}
 	for (const o of overlays) {
 		if (!o) continue;
@@ -1697,7 +1715,7 @@ function encodeSnapshotV3(
  */
 export function decodeSnapshot(bytes: Uint8Array): KernelSnapshot {
 	if (bytes.byteLength < MAGIC_LEN + 4) throw new Error("not an unkernel snapshot");
-	const magic = decoder.decode(bytes.subarray(0, MAGIC_LEN));
+	const magic = decodeUtf8(bytes.subarray(0, MAGIC_LEN));
 	if (magic !== MAGIC && magic !== MAGIC_V3) throw new Error("not an unkernel snapshot");
 	const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 	let p = MAGIC_LEN;

@@ -250,6 +250,7 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 	let preparedKinds: string[] | undefined;
 	let resolvePreparedModule: ((m: WebAssembly.Module) => void) | undefined;
 	let rejectPreparedModule: ((e: unknown) => void) | undefined;
+	let cleaningPrepared: Promise<void> | undefined;
 	const cleanupPrepared = (err?: unknown): Promise<void> => {
 		const prep: PreparedBoot | undefined = (preparedDisks || preparedSnapshot || rejectPreparedModule) ? {
 			disks: preparedDisks,
@@ -262,7 +263,11 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 		preparedHasDistro = false;
 		preparedSnapshot = undefined;
 		preparedKinds = undefined;
-		return closePrepared(prep, undefined, prep?.snapshot, err ?? new Error("aborted"));
+		if (!prep) return cleaningPrepared ?? Promise.resolve();
+		const prev = cleaningPrepared;
+		const next = Promise.all([prev, closePrepared(prep, undefined, prep.snapshot, err ?? new Error("aborted"))]).then(() => {});
+		cleaningPrepared = next;
+		return next;
 	};
 	let restoreMountsWaiter: { resolve: (keep: string[]) => void; reject: (e: Error) => void } | undefined;
 	const requestRestoreMounts = (mounts: MountsSnapshot, signal?: AbortSignal): Promise<readonly string[]> => {
@@ -548,7 +553,7 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 				soundIn: soundIn ?? false,
 				camera: camera ?? false,
 				// The protocol (VsockHost) runs on the owner; this side passes the packets.
-				vsock: spec.vsock ? { raw: { onPacket: onVsockPacket, onInit: (guestCid, rxMax) => post({ t: "vsock-ready", guestCid, rxMax }), keep: spec.vsockKeep, restoreMounts: requestRestoreMounts } } : false,
+				vsock: spec.vsock ? { raw: { onPacket: onVsockPacket, onInit: (guestCid, rxMax) => post({ t: "vsock-ready", guestCid, rxMax }), restoreMounts: requestRestoreMounts } } : false,
 				shm: !!spec.shm,
 				serial: spec.serial ? { ports: spec.serial, raw: { send: onSerial } } : false,
 				bluetooth: spec.bluetooth ? { raw: { send: onBt } } : false,
@@ -815,7 +820,7 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 			break;
 		case "abort":
 			abort.abort();
-			if (!booting) void cleanupPrepared();
+			if (!booting) void cleanupPrepared().finally(() => post({ t: "abort-ack" }));
 			break;
 		case "evdev": {
 			const ev = instance?.evdev;

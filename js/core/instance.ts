@@ -781,8 +781,8 @@ function kernelArg(cmdline: string, arg: string): string {
 /** Close a disk built from a spec: its close() (OpfsDisk, DistroDisk, FileDisk) or its store's (a CowDisk). */
 async function closeDisk(d: BlockDevice): Promise<void> {
 	try {
-		const c = d as BlockDevice & { close?: () => void; store?: { close?: () => Promise<void> } | null };
-		if (typeof c.close === "function") c.close();
+		const c = d as BlockDevice & { close?: () => void | Promise<void>; store?: { close?: () => Promise<void> } | null };
+		if (typeof c.close === "function") await c.close();
 		else await c.store?.close?.();
 	} catch {}
 }
@@ -1356,7 +1356,7 @@ export function prepareKernelBoot<T extends CreateKernelOptions>(opts: T): BootC
 	const savedMounts = meta?.devices?.vsock?.mounts;
 	// The worker's kernel (raw) resumes them with the connections its owner serves them on (keep or restoreMounts).
 	if (Array.isArray(savedMounts?.mounts) && savedMounts.mounts.length && raw && !raw.keep && !raw.restoreMounts)
-		throw new BootError("boot", `snapshot: it has host file systems (${savedMounts.mounts.map((m) => m.path).join(", ")}), which do not resume with vsock.raw`);
+		throw new BootError("boot", `snapshot: it has host file systems (${savedMounts.mounts.map((m) => m?.path ?? "?").join(", ")}), which do not resume with vsock.raw`);
 	const mountsWhy = meta && !raw && snapshotMountMismatch(savedMounts, mounts);
 	if (mountsWhy) throw new BootError("boot", `snapshot: ${mountsWhy}`);
 	return { options: opts, vopt, raw, mounts, commands, progress, log: opts.log ?? ((m) => console.error(m)) };
@@ -1395,12 +1395,16 @@ export async function bootLocalKernel(
 	const { signal } = opts;
 	const loadOpts = { signal, readFile: platform.readFile, onProgress: progress };
 	const snapOpenOpts = { signal, readFile: platform.readFile, openOpfs: platform.openOpfs };
+	const localSnapAbort = !prepared?.snapshot && opts.restore && isSnapshotSource(opts.restore) ? new AbortController() : undefined;
+	const localSnapOpenOpts = localSnapAbort
+		? { ...snapOpenOpts, signal: signal ? AbortSignal.any([signal, localSnapAbort.signal]) : localSnapAbort.signal }
+		: snapOpenOpts;
 
 	const kernelSource = opts.kernel ?? platform.defaultKernel();
 	let opened: OpenedSnapshotSource | undefined;
 	let openedP: Promise<OpenedSnapshotSource> | undefined = prepared?.snapshot;
 	if (!openedP && opts.restore && isSnapshotSource(opts.restore)) {
-		openedP = openSnapshotSource(opts.restore, snapOpenOpts);
+		openedP = openSnapshotSource(opts.restore, localSnapOpenOpts);
 	}
 	// If cpus was not specified and restore is a streaming source, parse its header first so we know whether to compile SMP.
 	if (openedP && opts.cpus === undefined && !(kernelSource instanceof WebAssembly.Module)) {
@@ -1438,6 +1442,7 @@ export async function bootLocalKernel(
 		initrdBytes = initrdRes;
 		prepared?.onModule?.(module);
 	} catch (e) {
+		localSnapAbort?.abort(e);
 		await closePrepared(prepared, opened, openedP, e);
 		throw e instanceof BootError ? e : new BootError("boot", (e as Error)?.message ?? String(e), { cause: e });
 	}
@@ -1458,7 +1463,7 @@ export async function bootLocalKernel(
 		const savedMounts = opened.header.devices?.vsock?.mounts;
 		if (Array.isArray(savedMounts?.mounts) && savedMounts.mounts.length && raw && !raw.keep && !raw.restoreMounts) {
 			await closePrepared(prepared, opened, undefined);
-			throw new BootError("boot", `snapshot: it has host file systems (${savedMounts.mounts.map((m) => m.path).join(", ")}), which do not resume with vsock.raw`);
+			throw new BootError("boot", `snapshot: it has host file systems (${savedMounts.mounts.map((m) => m?.path ?? "?").join(", ")}), which do not resume with vsock.raw`);
 		}
 		const mountsWhy = !raw && snapshotMountMismatch(savedMounts, mounts);
 		if (mountsWhy) {

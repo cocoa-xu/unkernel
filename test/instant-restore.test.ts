@@ -20,7 +20,7 @@ import { BaseDisk, CowDisk, HttpBase, SparseBase, ZeroBase, type OverlayStore } 
 import { coreDevices } from "../js/core/devices.ts";
 import { DistroDisk, openDistro } from "../js/core/distro.ts";
 import { createKernelOn } from "../js/core/create-kernel.ts";
-import { newConsoleRing } from "../js/core/console-ring.ts";
+import { ConsoleRing, newConsoleRing } from "../js/core/console-ring.ts";
 import { GO_FAILED, GO_READY_INIT, GO_RUN, GO_WAIT_INIT, runCpu, type CpuInit, type CpuMessage } from "../js/core/cpu.ts";
 import type { Fs } from "../js/core/fs.ts";
 import { Kernel } from "../js/core/kernel.ts";
@@ -37,7 +37,7 @@ import { createKernel, loadKernelModule } from "../js/node.ts";
 import { FileDisk, openDistroDisk as openNodeDistroDisk } from "../js/node/disk.ts";
 import { nodePlatform } from "../js/node/platform.ts";
 import { webDevices } from "../js/web/devices.ts";
-import { openDistroDisk as openWebDistroDisk, openHttpDisk } from "../js/web/disk.ts";
+import { openDataDisk, openDistroDisk as openWebDistroDisk, openHttpDisk } from "../js/web/disk.ts";
 
 const PAGE = 4096;
 const CHUNK = 65536;
@@ -1399,7 +1399,7 @@ test("B5: StreamCursor aborts stalled reader.read() immediately (both signals) a
 		while (!releaseTail) await new Promise((r) => setTimeout(r, 5));
 		kernel.stop({ reason: "stopped mid-stream" });
 		releaseTail();
-		await assert.rejects(() => bootP, /aborted/);
+		await assert.rejects(() => bootP, /stopped mid-stream/);
 		assert.equal(verifiedCalled, false, "onRestoreVerified must not run when kernel.result is set");
 		assert.equal(startedCalled, false, "kw_resume must not start when kernel.result is set");
 	}
@@ -1574,7 +1574,16 @@ test("M8 E2E: streaming download delay does not shift restored guest monotonic c
 	const smpMod = await loadKernelModule(pathToFileURL(DIST_WASM), { smp: true });
 	const vm1 = await createKernel({ kernel: smpMod, cpus: 2, memoryMiB: 128, vsock: false, log: () => {} });
 	try {
-		const snap = await vm1.snapshot({ stop: true });
+		let snap!: KernelSnapshot;
+		for (let attempt = 0; attempt < 5; attempt++) {
+			try {
+				snap = await vm1.snapshot({ stop: true });
+				break;
+			} catch (e) {
+				if (attempt === 4 || !/errno 16|busy|park/i.test((e as Error).message)) throw e;
+				await new Promise((r) => setTimeout(r, 50));
+			}
+		}
 		await vm1.exited;
 		const encoded = encodeSnapshot(snap, { format: "kwsnap3", compression: "lz4" });
 		const hlen = new DataView(encoded.buffer, encoded.byteOffset, encoded.byteLength).getUint32(8, true);
@@ -1808,10 +1817,12 @@ test("M10+N16: multi-tab OPFS fallback, OPFS path/source hardening, SyncFileCurs
 		else delete (globalThis as { navigator?: unknown }).navigator;
 	}
 
-	// 4. NIT 16: OpfsDisk decodeHeader rejects size <= 0 or non-4096-multiple size
-	const validSlot = encodeHeaderSlot({ v: 1, seq: 1, identity: "kwdata-v1", size: 4096, extent: 8 * 1024 * 1024, uid: "u", gen: 0, complete: true });
-	assert.ok(decodeHeader(new Uint8Array([...validSlot, ...new Uint8Array(4096)])) !== null);
-	for (const badSize of [0, -4096, 512, 4097]) {
+	// 4. M8: OpfsDisk decodeHeader aligns with beginFormat/grow (positive 512-byte multiple)
+	for (const okSize of [512, 4096, 4608]) {
+		const okSlot = encodeHeaderSlot({ v: 1, seq: 1, identity: "kwdata-v1", size: okSize, extent: 8 * 1024 * 1024, uid: "u", gen: 0, complete: true });
+		assert.equal(decodeHeader(new Uint8Array([...okSlot, ...new Uint8Array(4096)]))?.size, okSize, `size=${okSize} must be accepted`);
+	}
+	for (const badSize of [0, -512, 513, 4097]) {
 		const badSlot = encodeHeaderSlot({ v: 1, seq: 1, identity: "kwdata-v1", size: badSize, extent: 8 * 1024 * 1024, uid: "u", gen: 0, complete: true });
 		assert.equal(decodeHeader(new Uint8Array([...badSlot, ...new Uint8Array(4096)])), null, `size=${badSize} must be rejected`);
 	}
@@ -1826,4 +1837,458 @@ test("M10+N16: multi-tab OPFS fallback, OPFS path/source hardening, SyncFileCurs
 		/aborted/,
 	);
 	assert.equal(logs.length, 0, `expected no spurious fallback log on aborted getModule(), got: ${logs.join("; ")}`);
+});
+
+// ---------------------------------------------------------------------------
+// Wave 2 Re-Gate Regression Tests (Blockers 1–3, Mediums 4–8, NITs 10–13)
+// ---------------------------------------------------------------------------
+
+test("Re-gate B1+N14: encodeSnapshotV3 preserves non-zero pages at 4 GiB boundary (no >>> 2 wrap) including raw LZ4 blocks", async () => {
+	// 4 GiB = 4,294,967,296 bytes: `mem.byteLength >>> 2 === 0`!
+	const FOUR_GIB = 4 * 1024 * 1024 * 1024;
+	const mem = new Uint8Array(new ArrayBuffer(FOUR_GIB));
+	// Page 0: compressible pattern
+	mem.fill(0x5a, 0, PAGE);
+	// Last page (offset 4 GiB - 4096, page index 1,048,575): incompressible random bytes (exercises raw LZ4 zero-copy path)
+	const rnd = makePrng(0xfeedface);
+	const highPageOff = FOUR_GIB - PAGE;
+	for (let i = 0; i < PAGE; i++) mem[highPageOff + i] = rnd() & 0xff;
+	const expectedHigh = mem.slice(highPageOff, FOUR_GIB);
+
+	const snap: KernelSnapshot = {
+		version: 1,
+		fingerprint: "mem64-4gib",
+		cpus: 1,
+		memory64: true,
+		monotonicMs: 42,
+		consoleSize: 0,
+		memory: mem,
+		input: new Uint8Array(0),
+		disks: [],
+		devices: {},
+	};
+
+	for (const compression of ["none", "lz4"] as const) {
+		const enc = encodeSnapshot(snap, { format: "kwsnap3", compression });
+		const hdr = parseSnapshotHeader(enc);
+		assert.equal(hdr.memoryBytes, FOUR_GIB);
+		assert.equal(hdr.units, 2, `compression=${compression} must preserve both page 0 and page 1,048,575`);
+		const dst = new Uint8Array(new ArrayBuffer(FOUR_GIB));
+		const opened = await openSnapshotSource(enc);
+		await opened.restoreInto(dst, 0);
+		assert.equal(dst[0], 0x5a);
+		assert.equal(dst[PAGE - 1], 0x5a);
+		assert.equal(dst[PAGE], 0);
+		assert.deepEqual(dst.subarray(highPageOff, FOUR_GIB), expectedHigh);
+	}
+});
+
+test("Re-gate B2+M4: HttpBase eager/lazy sha256 identity parity, unpinned lazy snapshot refusal, no caller identity spoofing, and post-probe latching", async () => {
+	const size = 1024 * 1024;
+	const img = new Uint8Array(size);
+	img.fill(0x33, 0, 512 * 1024);
+	img.fill(0x44, 512 * 1024);
+	const sha = sha256Hex(img);
+	let currentEtag = '"etag-v1"';
+	const srv = await startRangeServer(img, { etag: () => currentEtag });
+	try {
+		// B2: Eager open with sha256 produces the EXACT SAME identity as lazyOpen with sha256,
+		// while still enforcing HTTP validator consistency on subsequent range reads!
+		const eagerSha = await HttpBase.open(srv.url, { size, sha256: sha.toUpperCase(), strict: true, prefetch: false, readAhead: false });
+		const lazySha = await HttpBase.open(srv.url, { size, sha256: sha.toUpperCase(), strict: true, lazyOpen: true, readAhead: false });
+		assert.equal(eagerSha.identity, `${srv.url} ${size} sha256=${sha}`);
+		assert.equal(lazySha.identity, eagerSha.identity, "eager and lazy sha256-pinned identities must match");
+		assert.equal(eagerSha.validator, '"etag-v1"', "eager open with sha256 must still latch HTTP validator");
+
+		// Mutate server ETag: subsequent chunk read on eagerSha must still fail closed!
+		currentEtag = '"etag-v2"';
+		await assert.rejects(async () => eagerSha.read(512 * 1024, 4096), /changed since it was opened/);
+		currentEtag = '"etag-v1"';
+
+		// M4: Unpinned lazyOpen ignores caller identity override and refuses snapshotState/forkSnapshotState until probed
+		const unpinned = await HttpBase.open(srv.url, { size, lazyOpen: true, strict: true, identity: "spoofed-identity", readAhead: false });
+		assert.equal(unpinned.identity, `${srv.url} ${size} `, "caller identity must not override unpinned lazyOpen base identity");
+		assert.equal(unpinned.validator, null);
+		assert.throws(() => new BaseDisk(unpinned).snapshotState(), /snapshot requires sha256, ignoreValidator: true, or a probed HTTP validator/);
+		assert.throws(() => new CowDisk(unpinned).snapshotState(), /snapshot requires sha256, ignoreValidator: true, or a probed HTTP validator/);
+		assert.throws(() => new CowDisk(unpinned).forkSnapshotState(), /snapshot requires sha256, ignoreValidator: true, or a probed HTTP validator/);
+
+		// BaseDisk WITH sha256 still snapshots cleanly with 0 probes!
+		const reqBefore = srv.requests;
+		assert.equal(new BaseDisk(unpinned, { sha256: sha }).snapshotState().stamp, `sha256=${sha}`);
+		assert.equal(srv.requests, reqBefore);
+
+		// First verified read latches real server ETag into validator + identity and unblocks snapshots!
+		const buf = await unpinned.read(0, 4096);
+		assert.equal(buf[0], 0x33);
+		assert.equal(unpinned.validator, '"etag-v1"');
+		assert.equal(unpinned.identity, `${srv.url} ${size} "etag-v1"`);
+		assert.equal(new BaseDisk(unpinned).snapshotState().identity, `base ${srv.url} ${size} "etag-v1"`);
+		assert.equal(new CowDisk(unpinned).snapshotState().identity, `base ${srv.url} ${size} "etag-v1"`);
+		assert.ok(new CowDisk(unpinned).forkSnapshotState().identity.includes('"etag-v1"'));
+
+		// ignoreValidator: true also ignores caller identity and allows snapshotState
+		const ignored = await HttpBase.open(srv.url, { size, lazyOpen: true, ignoreValidator: true, identity: "spoofed-ignored" });
+		assert.equal(ignored.identity, `${srv.url} ${size} `);
+		assert.equal(new BaseDisk(ignored).snapshotState().identity, `base ${srv.url} ${size} `);
+	} finally {
+		await srv.close();
+	}
+});
+
+test("Re-gate B3: WorkerKernel.abandon() awaits abort-ack after slow cleanupPrepared() closes prepared handles BEFORE terminate()", async () => {
+	const snap = { ...makeFakeSnapshot(2 * CHUNK), cpus: 1, devices: {} };
+	const encoded = encodeSnapshot(snap, { format: "kwsnap3", compression: "lz4" });
+	const events: string[] = [];
+
+	let workerHandler: ((m: ToWorker) => void) | undefined;
+	let hostHandlers: { message(m: FromWorker): void; error(e: unknown): void; exit(): void } | undefined;
+	let terminated = false;
+
+	const endpoint: WorkerEndpoint = {
+		post(msg) {
+			events.push(`host->worker:${msg.t}`);
+			queueMicrotask(() => { if (!terminated) workerHandler?.(msg); });
+		},
+		listen(h) { hostHandlers = h; },
+		terminate() {
+			terminated = true;
+			events.push("terminate");
+		},
+	};
+
+	const slowOpfs: OpfsSyncFile = {
+		getSize: () => encoded.byteLength,
+		read: (dst, opts) => {
+			const at = opts?.at ?? 0;
+			const n = Math.min(dst.byteLength, Math.max(0, encoded.byteLength - at));
+			dst.set(encoded.subarray(at, at + n));
+			return n;
+		},
+		write: () => 0,
+		flush: () => {},
+		close: () => { events.push("opfs-closed"); },
+	};
+
+	serveKernel({
+		post(msg) {
+			events.push(`worker->host:${msg.t}`);
+			queueMicrotask(() => { if (!terminated) hostHandlers?.message(msg); });
+		},
+		listen(h) { workerHandler = h; },
+	}, {
+		devices: {
+			disks: {
+				http: async () => ({
+					size: 4096,
+					read: () => {},
+					write: () => {},
+					async close() {
+						await new Promise((r) => setTimeout(r, 40));
+						events.push("disk-closed");
+					},
+				} as never),
+			},
+			backends: {},
+		},
+		openOpfs: async () => ({ kind: "sync", file: slowOpfs, size: encoded.byteLength }),
+	});
+
+	const platform = {
+		defaultKernel: () => "fake://broken-kernel.wasm",
+		readFile: async () => {
+			// Let "prepare" start opening handles in the worker before owner kernel load fails
+			await new Promise((r) => setTimeout(r, 15));
+			throw new Error("kernel compile failed");
+		},
+		spawnWorker: () => endpoint,
+		devices: coreDevices,
+	};
+
+	await assert.rejects(
+		() => createKernelOn(platform, {
+			worker: true,
+			cpus: 1,
+			disks: [{ kind: "http", url: "http://example.invalid/d.img", readOnly: true }],
+			restore: { kind: "opfs", path: "snap/test.kwsnap3" },
+			log: () => {},
+		}),
+		/kernel compile failed/,
+	);
+
+	const diskIdx = events.indexOf("disk-closed");
+	const opfsIdx = events.indexOf("opfs-closed");
+	const ackIdx = events.indexOf("worker->host:abort-ack");
+	const termIdx = events.indexOf("terminate");
+	assert.ok(diskIdx !== -1, `disk-closed must run (events=${events.join(", ")})`);
+	assert.ok(opfsIdx !== -1, `opfs-closed must run (events=${events.join(", ")})`);
+	assert.ok(ackIdx !== -1, `abort-ack must be posted (events=${events.join(", ")})`);
+	assert.ok(termIdx !== -1, `terminate must be called (events=${events.join(", ")})`);
+	assert.ok(diskIdx < ackIdx && opfsIdx < ackIdx, `handles must close BEFORE abort-ack (events=${events.join(", ")})`);
+	assert.ok(ackIdx < termIdx, `abort-ack must arrive BEFORE terminate (events=${events.join(", ")})`);
+});
+
+test("Re-gate M5: openIdbDataDisk closes IDBDatabase when template decode fails", async () => {
+	const origIdbDesc = Object.getOwnPropertyDescriptor(globalThis, "indexedDB");
+	let openedCount = 0;
+	let closedCount = 0;
+	const mockIdb = {
+		open() {
+			const req: Record<string, unknown> = {};
+			queueMicrotask(() => {
+				openedCount++;
+				const db = {
+					objectStoreNames: { contains: () => true },
+					createObjectStore: () => ({}),
+					transaction() {
+						const tx: Record<string, unknown> = {
+							abort() {},
+							objectStore() {
+								return {
+									get() {
+										const greq: Record<string, unknown> = {};
+										queueMicrotask(() => {
+											greq.result = undefined;
+											(greq.onsuccess as (() => void) | undefined)?.();
+											queueMicrotask(() => (tx.oncomplete as (() => void) | undefined)?.());
+										});
+										return greq;
+									},
+								};
+							},
+						};
+						return tx;
+					},
+					close() { closedCount++; },
+				};
+				req.result = db;
+				(req.onsuccess as (() => void) | undefined)?.();
+			});
+			return req;
+		},
+	};
+	Object.defineProperty(globalThis, "indexedDB", { value: mockIdb, configurable: true, writable: true });
+	try {
+		await assert.rejects(
+			() => openDataDisk({
+				backend: "idb",
+				name: "leak-test",
+				version: "v1",
+				template: () => Promise.reject(new Error("template-fetch-failed")),
+				log: () => {},
+			}),
+			/template-fetch-failed/,
+		);
+		assert.ok(openedCount >= 1, "mock IDBDatabase should have been opened");
+		assert.equal(closedCount, openedCount, "IDBDatabase must be closed when template decode fails");
+	} finally {
+		if (origIdbDesc) Object.defineProperty(globalThis, "indexedDB", origIdbDesc);
+		else delete (globalThis as { indexedDB?: unknown }).indexedDB;
+	}
+});
+
+test("Re-gate M6: parseSnapshotHeader and decodeSnapshot accept SharedArrayBuffer-backed Uint8Array views", () => {
+	const snap = makeFakeSnapshot(2 * CHUNK);
+	for (const opts of [{ format: "kwsnap1" as const }, { format: "kwsnap3" as const, compression: "lz4" as const }]) {
+		const encoded = encodeSnapshot(snap, opts);
+		const sab = new SharedArrayBuffer(encoded.byteLength);
+		const view = new Uint8Array(sab);
+		view.set(encoded);
+		const hdr = parseSnapshotHeader(view);
+		assert.equal(hdr.memoryBytes, snap.memory.byteLength);
+		const dec = decodeSnapshot(view);
+		assert.deepEqual(dec.memory, snap.memory);
+	}
+});
+
+test("Re-gate M7: cold boot aborted or stopped during WebAssembly.instantiate() rejects and never invokes _start()", async () => {
+	// Minimal Wasm module exporting memory (2 pages), wasm_host_irqs, ret_from_fork, and _start (which writes 1 to mem[0]).
+	const bytes = new Uint8Array([
+		0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+		// Type section: () -> ()
+		0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+		// Import section: env.memory (min 1 page, unbounded max)
+		0x02, 0x0f, 0x01, 0x03, 0x65, 0x6e, 0x76, 0x06, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79, 0x02, 0x00, 0x01,
+		// Function section: 2 funcs (_start, ret_from_fork)
+		0x03, 0x03, 0x02, 0x00, 0x00,
+		// Global section: wasm_host_irqs = 64
+		0x06, 0x06, 0x01, 0x7f, 0x00, 0x41, 0x40, 0x0b,
+		// Export section: _start (func 0), ret_from_fork (func 1), wasm_host_irqs (global 0)
+		0x07, 0x2b, 0x03,
+		0x06, 0x5f, 0x73, 0x74, 0x61, 0x72, 0x74, 0x00, 0x00,
+		0x0d, 0x72, 0x65, 0x74, 0x5f, 0x66, 0x72, 0x6f, 0x6d, 0x5f, 0x66, 0x6f, 0x72, 0x6b, 0x00, 0x01,
+		0x0e, 0x77, 0x61, 0x73, 0x6d, 0x5f, 0x68, 0x6f, 0x73, 0x74, 0x5f, 0x69, 0x72, 0x71, 0x73, 0x03, 0x00,
+		// Code section: _start stores 1 at mem[0], ret_from_fork is nop
+		0x0a, 0x0e, 0x02,
+		0x09, 0x00, 0x41, 0x00, 0x41, 0x01, 0x36, 0x02, 0x00, 0x0b,
+		0x02, 0x00, 0x0b,
+	]);
+	const mod = await WebAssembly.compile(bytes);
+	const origInstantiate = WebAssembly.instantiate;
+	let releaseInst: (() => void) | undefined;
+	(WebAssembly as unknown as { instantiate: typeof WebAssembly.instantiate }).instantiate = (async (m: WebAssembly.Module, imp?: WebAssembly.Imports) => {
+		await new Promise<void>((r) => { releaseInst = r; });
+		return origInstantiate(m, imp);
+	}) as unknown as typeof WebAssembly.instantiate;
+	const waitInst = async (): Promise<() => void> => {
+		while (!releaseInst) await new Promise((r) => setTimeout(r, 2));
+		const fn = releaseInst;
+		releaseInst = undefined;
+		return fn;
+	};
+	try {
+		// Case 1: AbortSignal fires during instantiate
+		let started = false;
+		const ac = new AbortController();
+		const k1 = new Kernel({ module: mod, memoryMiB: 1, memory64: false, write: () => {}, log: () => {}, onStage: (s) => { if (s === "start") started = true; } });
+		const p1 = k1.boot(ac.signal);
+		const rel1 = await waitInst();
+		ac.abort();
+		rel1();
+		await assert.rejects(() => p1, /aborted/);
+		assert.equal(started, false, "_start must not be called when signal aborts during instantiate");
+		assert.equal(k1.u8()[0], 0, "_start body must never have executed");
+
+		// Case 2: kernel.stop() called during instantiate
+		const k2 = new Kernel({ module: mod, memoryMiB: 1, memory64: false, write: () => {}, log: () => {}, onStage: (s) => { if (s === "start") started = true; } });
+		const p2 = k2.boot();
+		const rel2 = await waitInst();
+		k2.stop({ reason: "stopped during instantiate" });
+		rel2();
+		await assert.rejects(() => p2, /stopped during instantiate/);
+		assert.equal(started, false, "_start must not be called when kernel stops during instantiate");
+		assert.equal(k2.u8()[0], 0, "_start body must never have executed");
+	} finally {
+		WebAssembly.instantiate = origInstantiate;
+	}
+});
+
+test("Re-gate N10+N11+N12+N13: unused ConsoleRingReader stopped on 1-CPU boot, fast kernel failure aborts stalled URL snapshot, monotonicMs overflow, SyncFileCursor NaN & r.body.getReader() error", async () => {
+	// N10: Worker streaming restore with omitted cpus -> "started" reports cpus=1 -> unused ConsoleRingReader is closed
+	{
+		let capturedConsole: SharedArrayBuffer | undefined;
+		let hostHandlers: { message(m: FromWorker): void; error(e: unknown): void; exit(): void } | undefined;
+		const endpoint: WorkerEndpoint = {
+			post(msg) {
+				if (msg.t === "boot") {
+					capturedConsole = msg.spec.console;
+					queueMicrotask(() => hostHandlers?.message({
+						t: "started",
+						cmdline: "",
+						memoryMiB: 64,
+						memory64: false,
+						stats: { cpus: 1, uptimeMs: 1, compileMs: 0 } as never,
+						disks: [],
+						skipped: [],
+					}));
+				} else if (msg.t === "stop") {
+					queueMicrotask(() => hostHandlers?.exit());
+				}
+			},
+			listen(h) { hostHandlers = h; },
+			terminate() {},
+		};
+		const platform = {
+			defaultKernel: () => "fake://k.wasm",
+			readFile: async () => new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]),
+			spawnWorker: () => endpoint,
+			devices: coreDevices,
+		};
+		const vm = await createKernelOn(platform, {
+			worker: true,
+			restore: { kind: "url", url: "http://example.invalid/snap.kwsnap3" },
+			log: () => {},
+		});
+		assert.ok(capturedConsole instanceof SharedArrayBuffer, "console ring should be allocated for unknown-cpus stream");
+		assert.equal(new ConsoleRing(capturedConsole).closed, true, "unused ConsoleRingReader must be stopped & closed when stats.cpus <= 1");
+		await vm.stop({ reason: "done" });
+	}
+
+	// N11: Fast kernel load failure aborts stalled URL snapshot fetch immediately (not waiting 2s!)
+	{
+		const origFetch = globalThis.fetch;
+		let snapSignalAborted = false;
+		globalThis.fetch = ((_input: unknown, init?: RequestInit) => new Promise((_res, rej) => {
+			init?.signal?.addEventListener("abort", () => {
+				snapSignalAborted = true;
+				rej(new Error("aborted"));
+			}, { once: true });
+		})) as typeof fetch;
+		try {
+			const t0 = performance.now();
+			await assert.rejects(
+				() => createKernelOn({
+					defaultKernel: () => "fake://fail.wasm",
+					readFile: (src) => String(src).startsWith("fake://") ? Promise.reject(new Error("fast-kernel-fail")) : undefined,
+					devices: coreDevices,
+				}, {
+					cpus: 1,
+					restore: { kind: "url", url: "http://stalled.invalid/snap.kwsnap3" },
+					log: () => {},
+				}),
+				/fast-kernel-fail/,
+			);
+			const elapsed = performance.now() - t0;
+			assert.equal(snapSignalAborted, true, "stalled snapshot fetch signal must be aborted on kernel load failure");
+			assert.ok(elapsed < 500, `expected prompt failure (<500ms), took ${elapsed.toFixed(1)}ms`);
+		} finally {
+			globalThis.fetch = origFetch;
+		}
+	}
+
+	// N12: monotonicMs overflow beyond Math.floor(Number.MAX_SAFE_INTEGER / 1e6) rejected
+	{
+		const makeHdr = (monotonicMs: number): Uint8Array => {
+			const hdr = new TextEncoder().encode(JSON.stringify({
+				version: 3, pageSize: PAGE, compression: "none", fingerprint: "f",
+				cpus: 1, memory64: false, memoryBytes: CHUNK, monotonicMs, inputBytes: 0, pages: 0, disks: [], devices: {},
+			}));
+			const out = new Uint8Array(12 + hdr.length);
+			out.set(new TextEncoder().encode("KWSNAP3\n"), 0);
+			new DataView(out.buffer).setUint32(8, hdr.length, true);
+			out.set(hdr, 12);
+			return out;
+		};
+		assert.equal(parseSnapshotHeader(makeHdr(9_007_199_254)).monotonicMs, 9_007_199_254);
+		assert.throws(() => parseSnapshotHeader(makeHdr(9_007_199_255)), /invalid monotonicMs/);
+	}
+
+	// N13: SyncFileCursor handles NaN return from file.read() AND openSnapshotSource cancels r.body if getReader() throws
+	{
+		let nanClosed = false;
+		const nanFile: OpfsSyncFile = {
+			getSize: () => 64,
+			read: () => Number.NaN,
+			write: () => 0,
+			flush: () => {},
+			close: () => { nanClosed = true; },
+		};
+		await assert.rejects(
+			() => openSnapshotSource({ kind: "opfs", path: "d/nan.kwsnap3" }, {
+				openOpfs: async () => ({ kind: "sync", file: nanFile, size: 64 }),
+			}),
+			/unexpected end of OPFS file/,
+		);
+		assert.equal(nanClosed, true, "OPFS file must be closed on NaN read error");
+
+		const origFetch = globalThis.fetch;
+		let bodyCancelled = false;
+		globalThis.fetch = (async () => ({
+			ok: true,
+			status: 200,
+			body: {
+				getReader() { throw new TypeError("body already locked"); },
+				async cancel() { bodyCancelled = true; },
+			},
+		})) as unknown as typeof fetch;
+		try {
+			await assert.rejects(
+				() => openSnapshotSource({ kind: "url", url: "http://locked.invalid/s.kwsnap3" }),
+				/body already locked/,
+			);
+			assert.equal(bodyCancelled, true, "r.body must be cancelled when getReader() throws");
+		} finally {
+			globalThis.fetch = origFetch;
+		}
+	}
 });

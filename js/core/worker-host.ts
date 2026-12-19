@@ -275,6 +275,7 @@ export class WorkerKernel implements KernelHandle {
 	#cameraFormat: CameraFormat | null | undefined;
 	#shared: SharedOwner | undefined;
 	#console: ConsoleRingReader | undefined;
+	#abortAck: (() => void) | undefined;
 	#encoder: TextEncoder | undefined;
 	#vsock: VsockHost | undefined;
 	#vsockOut: Uint8Array[] = [];
@@ -475,6 +476,11 @@ export class WorkerKernel implements KernelHandle {
 			this.#disks = m.disks;
 			this.#skipped = m.skipped;
 			this.#isStarted = true;
+			if (m.stats.cpus <= 1 && this.#console) {
+				this.#console.stop();
+				this.#console.ring.close();
+				this.#console = undefined;
+			}
 			this.#sound?.startRing();
 			this.#soundIn?.startRing();
 			this.#resolveStarted();
@@ -647,6 +653,10 @@ export class WorkerKernel implements KernelHandle {
 		case "restore-mounts":
 			void this.#handleRestoreMounts(m.mounts);
 			break;
+		case "abort-ack":
+			this.#abortAck?.();
+			this.#abortAck = undefined;
+			break;
 		case "exit":
 			this.#setStats(m.stats);
 			this.#disks = m.disks;
@@ -720,10 +730,30 @@ export class WorkerKernel implements KernelHandle {
 	}
 
 	/** @internal Loading the kernel failed before the boot message was sent: end the worker. */
-	abandon(reason: string, abortWorker = false): void {
+	async abandon(reason: string, abortWorker = false, abortWaitMs = 500): Promise<void> {
 		this.started.catch(() => {});
 		if (abortWorker && !this.#result) {
-			try { this.#endpoint.post({ t: "abort" }); } catch {}
+			const acked = new Promise<void>((resolve) => {
+				let done = false;
+				const finish = () => {
+					if (done) return;
+					done = true;
+					clearTimeout(timer);
+					if (this.#abortAck === finish) this.#abortAck = undefined;
+					resolve();
+				};
+				const timer = setTimeout(finish, abortWaitMs);
+				(timer as { unref?: () => void }).unref?.();
+				this.#abortAck = finish;
+			});
+			let posted = false;
+			try {
+				this.#endpoint.post({ t: "abort" });
+				posted = true;
+			} catch {
+				this.#abortAck?.();
+			}
+			if (posted) await acked;
 		}
 		this.#finish({ code: 1, reason, kind: "fatal" });
 	}
@@ -740,9 +770,12 @@ export class WorkerKernel implements KernelHandle {
 
 	#finish(res: ExitResult): void {
 		if (this.#result) return;
+		this.#abortAck?.();
+		this.#abortAck = undefined;
 		// What the CPUs wrote before the exit, which the worker reported after it.
 		const con = this.#console;
 		if (con) {
+			this.#console = undefined;
 			con.take();
 			con.stop();
 			con.ring.close();
@@ -1422,7 +1455,7 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 	} catch (e) {
 		inputAbort?.abort(e);
 		void tailscale?.close();
-		vm.abandon((e as Error)?.message ?? String(e), sentPrepare);
+		await vm.abandon((e as Error)?.message ?? String(e), sentPrepare);
 		throw e;
 	}
 	// `signal` aborts the boot until createKernel() resolves, and has no effect after.
@@ -1438,7 +1471,7 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 		const retry = compileHere && (typeof src === "string" || src instanceof URL || src instanceof ArrayBuffer || ArrayBuffer.isView(src));
 		if (!retry) {
 			void tailscale?.close();
-			vm.abandon((e as Error)?.message ?? String(e), sentPrepare);
+			await vm.abandon((e as Error)?.message ?? String(e), sentPrepare);
 			throw new BootError("support", `cannot send the kernel to the worker: ${(e as Error)?.message ?? e}`, { cause: e });
 		}
 		log(`[host] the compiled kernel could not be posted to the worker (${(e as Error)?.message ?? e}); the worker loads it itself`);
@@ -1447,7 +1480,7 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 			endpoint.post({ t: "boot", spec: { ...spec, kernel, compileMs: undefined } }, [...transfer, ...kernelTransfer]);
 		} catch (e2) {
 			void tailscale?.close();
-			vm.abandon((e2 as Error)?.message ?? String(e2), sentPrepare);
+			await vm.abandon((e2 as Error)?.message ?? String(e2), sentPrepare);
 			throw e2;
 		}
 	}

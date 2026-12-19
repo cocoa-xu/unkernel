@@ -1098,6 +1098,8 @@ export class CowDisk implements BlockDevice {
 	/** Identity of the base needed by a forkable snapshot. The overlay carries the writes. */
 	forkSnapshotState(): DiskSnapshotState {
 		if (this.store) throw new Error("forkable snapshots require an in-memory CowDisk without a store");
+		if (this.base instanceof HttpBase && LAZY_UNPINNED_HTTP.has(this.base))
+			throw new Error(`${this.base.url}: snapshot requires sha256, ignoreValidator: true, or a probed HTTP validator on a lazyOpen disk`);
 		if (this.base instanceof HttpBase && !this.base.validator) throw new Error("forkable snapshots need an HTTP base opened in strict mode with a validator");
 		const name = this.base.snapshotIdentity?.() ?? this.base.identity;
 		if (!name) throw new Error("its base image has no identity to check on restore");
@@ -1154,6 +1156,8 @@ export class CowDisk implements BlockDevice {
 	}
 
 	snapshotState(): DiskSnapshotState {
+		if (this.base instanceof HttpBase && LAZY_UNPINNED_HTTP.has(this.base))
+			throw new Error(`${this.base.url}: snapshot requires sha256, ignoreValidator: true, or a probed HTTP validator on a lazyOpen disk`);
 		if (this.persistent) {
 			const name = this.store!.name ?? "store";
 			return { name, identity: `store ${name} ${this.storeIdentity ?? ""} uid=${this.storeUid ?? "-"}`, gen: this.gen };
@@ -1374,9 +1378,9 @@ export interface HttpBaseOptions {
 	 * total size when opening eagerly or on the first lazy HTTP response.
 	 */
 	size?: number;
-	/** Optional base identity override when `lazyOpen: true` (default `${url} ${size} `; ignored on eager open). */
+	/** Deprecated/ignored on HttpBase: base identity is always derived from `sha256` or the verified HTTP validator. */
 	identity?: string;
-	/** Optional expected SHA-256 hex digest (64 hex digits) to content-pin a `lazyOpen: true` HTTP base identity. */
+	/** Optional expected SHA-256 hex digest (64 hex digits) to content-pin the HTTP base identity (consistent across eager and `lazyOpen: true`). */
 	sha256?: string;
 	/**
 	 * Skip the opening 256 KiB Range probe when `size` is provided: `open()` performs
@@ -1444,7 +1448,7 @@ export class HttpBase implements DiskBase {
 	 * read() verifies `Content-Range` total length against `size` and fails
 	 * closed on any mismatch.
 	 */
-	static async open(url: string, { chunkSize = 256 * 1024, maxRequest = 4 * 1024 * 1024, readAhead = 4 * 1024 * 1024, strict = false, ignoreValidator = false, prefetch, background, cacheTurns = false, log, size: expectedSize, identity, sha256, lazyOpen = false, cache }: HttpBaseOptions = {}): Promise<HttpBase> {
+	static async open(url: string, { chunkSize = 256 * 1024, maxRequest = 4 * 1024 * 1024, readAhead = 4 * 1024 * 1024, strict = false, ignoreValidator = false, prefetch, background, cacheTurns = false, log, size: expectedSize, sha256, lazyOpen = false, cache }: HttpBaseOptions = {}): Promise<HttpBase> {
 		const normSha = normalizeSha256(sha256, url);
 		if (expectedSize !== undefined && (!Number.isSafeInteger(expectedSize) || expectedSize <= 0 || expectedSize % 512 !== 0)) {
 			throw new Error(`${url}: size must be a positive safe integer multiple of 512 (got ${expectedSize})`);
@@ -1457,10 +1461,14 @@ export class HttpBase implements DiskBase {
 			b.url = url;
 			b.size = expectedSize;
 			if (log) b.log = log;
-			b.identity = normSha
-				? `${url} ${b.size} sha256=${normSha}`
-				: (identity && !identity.startsWith("distro ") ? identity : `${url} ${b.size} `);
-			if (!normSha && !ignoreValidator) LAZY_UNPINNED_HTTP.add(b);
+			if (normSha) {
+				b.identity = `${url} ${b.size} sha256=${normSha}`;
+			} else if (ignoreValidator) {
+				b.identity = `${url} ${b.size} `;
+			} else {
+				b.identity = `${url} ${b.size} `;
+				LAZY_UNPINNED_HTTP.add(b);
+			}
 			b.#ignoreValidator = ignoreValidator;
 			b.#lazyStrict = strict && !ignoreValidator;
 			b.#lazyUnprobed = true;
@@ -1497,7 +1505,7 @@ export class HttpBase implements DiskBase {
 		b.size = size;
 		if (log) b.log = log;
 		const validator = ignoreValidator ? "" : r.headers.get("etag") ?? r.headers.get("last-modified") ?? "";
-		b.identity = `${url} ${b.size} ${validator}`;
+		b.identity = normSha ? `${url} ${b.size} sha256=${normSha}` : `${url} ${b.size} ${validator}`;
 		if (strict) b.validator = validator;
 		b.#seen = validator;
 		b.#ignoreValidator = ignoreValidator;
@@ -1592,6 +1600,10 @@ export class HttpBase implements DiskBase {
 			if (!this.#ignoreValidator) {
 				if (this.#lazyStrict && this.validator === null) this.validator = v;
 				if (!this.#seen) this.#seen = v;
+				if (LAZY_UNPINNED_HTTP.has(this)) {
+					this.identity = `${this.url} ${this.size} ${v}`;
+					LAZY_UNPINNED_HTTP.delete(this);
+				}
 			}
 			return;
 		}
@@ -2013,6 +2025,8 @@ export class BaseDisk implements BlockDevice {
 				stamp: `sha256=${this.#sha256}`,
 			};
 		}
+		if (this.base instanceof HttpBase && LAZY_UNPINNED_HTTP.has(this.base))
+			throw new Error(`${this.base.url}: snapshot requires sha256, ignoreValidator: true, or a probed HTTP validator on a lazyOpen disk`);
 		if (!this.base.identity) throw new Error("its base image has no identity to check on restore");
 		return { name: this.base.identity, identity: `base ${this.base.identity}`, gen: 0 };
 	}

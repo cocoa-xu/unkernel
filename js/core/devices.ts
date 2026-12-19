@@ -200,8 +200,7 @@ export interface DeviceRegistry {
 export const coreDevices: DeviceRegistry = {
 	disks: {
 		async http(spec: HttpDiskSpec, ctx: DeviceContext) {
-			const identity = ctx.index === -1 || (!spec.sha256 && spec.identity?.startsWith("distro ")) ? undefined : spec.identity;
-			const opts = { chunkSize: spec.chunkSize, prefetch: spec.prefetch, ignoreValidator: spec.ignoreValidator, cacheTurns: spec.cacheTurns, size: spec.size, identity, sha256: spec.readOnly ? undefined : spec.sha256, lazyOpen: spec.lazyOpen, cache: spec.cache, log: ctx.log };
+			const opts = { chunkSize: spec.chunkSize, prefetch: spec.prefetch, ignoreValidator: spec.ignoreValidator, cacheTurns: spec.cacheTurns, size: spec.size, sha256: spec.readOnly ? undefined : spec.sha256, lazyOpen: spec.lazyOpen, cache: spec.cache, log: ctx.log };
 			if (spec.readOnly) return new BaseDisk(await HttpBase.open(spec.url, { ...opts, strict: true }), { sha256: spec.sha256 });
 			return new CowDisk(await HttpBase.open(spec.url, opts), { log: ctx.log });
 		},
@@ -245,8 +244,8 @@ export interface SkippedDisk {
 /** Close a disk built from a spec: its close() (OpfsDisk, DistroDisk, FileDisk) or its store's (a CowDisk). Errors are ignored. */
 export async function closeDisk(d: BlockDevice): Promise<void> {
 	try {
-		const c = d as BlockDevice & { close?: () => void; store?: { close?: () => Promise<void> } | null };
-		if (typeof c.close === "function") c.close();
+		const c = d as BlockDevice & { close?: () => void | Promise<void>; store?: { close?: () => Promise<void> } | null };
+		if (typeof c.close === "function") await c.close();
 		else await c.store?.close?.();
 	} catch {}
 }

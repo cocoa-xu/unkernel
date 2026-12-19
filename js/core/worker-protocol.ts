@@ -147,11 +147,6 @@ export interface WorkerBootSpec {
 	 * sent in an earlier `"prepare"` message to overlap opening with Wasm compile.
 	 */
 	prepared?: boolean;
-	/**
-	 * The vsock connections (`guestPort:hostPort`) the restored kernel keeps:
-	 * those of the host file systems the owner serves again (MountTable.restore()).
-	 */
-	vsockKeep?: string[];
 	/** Sample guest pcs (CreateKernelOptions.profile); the worker starts the sampler thread itself. */
 	profile?: ProfileOptions;
 }
@@ -363,6 +358,8 @@ export type FromWorker =
 	 * validates and restores `mounts` on its thread and replies with `"restore-mounts-result"`.
 	 */
 	| { t: "restore-mounts"; mounts: MountsSnapshot }
+	/** Sent in reply to "abort" once any prepared disks/snapshots have finished closing. */
+	| { t: "abort-ack" }
 	/** Sent after every save in flight has settled, so the worker can be ended at once; with the profile option, its last report. */
 	| { t: "exit"; result: WorkerExit; stats: InstanceStats; disks: DiskState[]; profile?: ProfileReport };
 

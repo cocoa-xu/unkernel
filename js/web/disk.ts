@@ -343,9 +343,9 @@ export interface HttpDiskOptions {
 	lazyOpen?: boolean;
 	/** Expected image size in bytes (positive safe integer multiple of 512); required with `lazyOpen: true`. */
 	size?: number;
-	/** Optional expected SHA-256 hex digest (64 hex digits) to content-pin a persistent `lazyOpen: true` base identity. */
+	/** Optional expected SHA-256 hex digest (64 hex digits) to content-pin the base identity across eager and `lazyOpen: true` opens. */
 	sha256?: string;
-	/** Optional base identity override for `lazyOpen: true`. */
+	/** Deprecated/ignored on HttpBase: base identity is derived from `sha256` or the verified HTTP validator. */
 	identity?: string;
 	/** Optional HTTP fetch cache mode override (e.g. `"force-cache"` or `"default"`). */
 	cache?: RequestCache;
@@ -360,12 +360,12 @@ export interface HttpDiskOptions {
  * A saved overlay that belongs to another version of the image (size, ETag)
  * is dropped, loudly (it would corrupt the file system).
  */
-export async function openHttpDisk(url: string, { name = url, persist = true, chunkSize, ignoreValidator, cacheTurns = true, lazyOpen, size, sha256, identity, cache, log, onError }: HttpDiskOptions = {}): Promise<CowDisk> {
+export async function openHttpDisk(url: string, { name = url, persist = true, chunkSize, ignoreValidator, cacheTurns = true, lazyOpen, size, sha256, cache, log, onError }: HttpDiskOptions = {}): Promise<CowDisk> {
 	const normSha = normalizeSha256(sha256, url);
 	if (persist && lazyOpen && !normSha && !ignoreValidator) {
 		throw new Error(`${url}: lazyOpen on a persistent HTTP disk requires sha256 or ignoreValidator: true`);
 	}
-	const base = await HttpBase.open(url, { chunkSize, ignoreValidator, cacheTurns, lazyOpen, size, sha256: normSha, identity, cache, log });
+	const base = await HttpBase.open(url, { chunkSize, ignoreValidator, cacheTurns, lazyOpen, size, sha256: normSha, cache, log });
 	const store = persist && typeof indexedDB !== "undefined" ? new IdbStore(name, { log }) : null;
 	return new CowDisk(base, { store, log, onError }).open({ onMismatch: "clear" });
 }
@@ -576,41 +576,44 @@ async function openIdbDataDisk({ name = DATA_DISK_NAME, version = DATA_DISK_VERS
 
 	await warnOtherVersions(name, version, log);
 	// The saved size (another format's identity: none, and the open below refuses it), grown to `want`.
-	const savedId = await store.identity();
-	if (savedId !== undefined && isFencedIdentity(savedId)) {
-		await store.close();
-		throw formatError(`the data disk now lives in OPFS (this browser's origin private file system, where the page keeps it in worker mode); ` +
-			`IndexedDB ${store.name} only marks the move (its blocks are removed after it), and this page leaves it as it is`);
+	try {
+		const savedId = await store.identity();
+		if (savedId !== undefined && isFencedIdentity(savedId)) {
+			throw formatError(`the data disk now lives in OPFS (this browser's origin private file system, where the page keeps it in worker mode); ` +
+				`IndexedDB ${store.name} only marks the move (its blocks are removed after it), and this page leaves it as it is`);
+		}
+		const savedSize = identitySize(savedId, name, version);
+		let tpl: KwsparseImage | undefined;
+		const getTpl = async () => (tpl ??= await decodeTemplate(template));
+		const want = savedSize !== undefined
+			? (size !== undefined && size > 0 ? Math.max(savedSize, Math.floor(size / BLOCK) * BLOCK) : undefined)
+			: wantSize(await getTpl(), size);
+		let eff = savedSize ?? want ?? (await getTpl()).size;
+		if (savedId !== undefined && want !== undefined && want > eff && await store.relabel(savedId, idOf(want))) {
+			log(`[host] data disk: grew from ${eff / 1073741824} GiB to ${want / 1073741824} GiB (the guest grows its file system at boot)`);
+			eff = want;
+		}
+		const identity = idOf(eff);
+		const st = await store.open(identity, { onMismatch: "refuse" });
+		if (st.mismatch !== undefined) {
+			throw formatError(`the saved data disk is "${st.mismatch}", this page expects "${identity}"; it was left untouched`);
+		}
+		const d = new CowDisk(new ZeroBase(eff), { store, log, onError });
+		if (!st.initialized) {
+			const t = await getTpl();
+			const uid = await store.seed(t.indices.map((b, i) => [b, t.block(i).slice()]), identity);
+			d.adoptStore({ keys: new Set(t.indices), initialized: true, gen: 0, uid }, identity);
+			d.seeded = true;
+			log(`[host] data disk: created from the template (${t.indices.length} blocks) in IndexedDB ${store.name}`);
+		} else {
+			d.adoptStore(st, identity);
+		}
+		d.identity = identity;
+		return d;
+	} catch (e) {
+		await store.close().catch(() => {});
+		throw e;
 	}
-	const savedSize = identitySize(savedId, name, version);
-	let tpl: KwsparseImage | undefined;
-	const getTpl = async () => (tpl ??= await decodeTemplate(template));
-	const want = savedSize !== undefined
-		? (size !== undefined && size > 0 ? Math.max(savedSize, Math.floor(size / BLOCK) * BLOCK) : undefined)
-		: wantSize(await getTpl(), size);
-	let eff = savedSize ?? want ?? (await getTpl()).size;
-	if (savedId !== undefined && want !== undefined && want > eff && await store.relabel(savedId, idOf(want))) {
-		log(`[host] data disk: grew from ${eff / 1073741824} GiB to ${want / 1073741824} GiB (the guest grows its file system at boot)`);
-		eff = want;
-	}
-	const identity = idOf(eff);
-	const st = await store.open(identity, { onMismatch: "refuse" });
-	if (st.mismatch !== undefined) {
-		await store.close();
-		throw formatError(`the saved data disk is "${st.mismatch}", this page expects "${identity}"; it was left untouched`);
-	}
-	const d = new CowDisk(new ZeroBase(eff), { store, log, onError });
-	if (!st.initialized) {
-		const t = await getTpl();
-		const uid = await store.seed(t.indices.map((b, i) => [b, t.block(i).slice()]), identity);
-		d.adoptStore({ keys: new Set(t.indices), initialized: true, gen: 0, uid }, identity);
-		d.seeded = true;
-		log(`[host] data disk: created from the template (${t.indices.length} blocks) in IndexedDB ${store.name}`);
-	} else {
-		d.adoptStore(st, identity);
-	}
-	d.identity = identity;
-	return d;
 }
 
 /** The OpfsDisk of a data disk (its meta file taken: the lock), in a dedicated worker. */

@@ -1531,6 +1531,7 @@ export class Kernel {
 				try {
 					instance = await WebAssembly.instantiate(module, this.imports());
 				} catch (e) {
+					if (signal?.aborted || this.result) throw new Error(signal?.aborted ? "aborted" : this.result!.reason);
 					if (!(e instanceof WebAssembly.LinkError)) throw e;
 					const pages = this.memory.buffer.byteLength / 65536;
 					let memory64 = this.memory64, shared = this.sharedMemory;
@@ -1551,6 +1552,7 @@ export class Kernel {
 					this.sharedMemory = shared;
 				}
 			}
+			if (signal?.aborted || this.result) throw new Error(signal?.aborted ? "aborted" : this.result!.reason);
 			const ex = (this.exports = instance.exports);
 			const addr = (name: string) => {
 				const g = ex[name];
@@ -1604,7 +1606,7 @@ export class Kernel {
 					const src = opened;
 					opened = undefined;
 					const restoredDisks = await src.restoreInto(this.u8(), dstUsedEnd, signal);
-					if (signal?.aborted || this.result) throw new Error("aborted");
+					if (signal?.aborted || this.result) throw new Error(signal?.aborted ? "aborted" : this.result!.reason);
 					restoreInput = src.input;
 					const seen = new Set<CowDisk>();
 					for (const [i, d] of this.block.disks.entries()) {
@@ -1624,10 +1626,10 @@ export class Kernel {
 					restoreInput = snap.input;
 				}
 				// createKernel() rejects an aborted/stopped boot: keep host mounts and disks untouched.
-				if (signal?.aborted || this.result) throw new Error("aborted");
+				if (signal?.aborted || this.result) throw new Error(signal?.aborted ? "aborted" : this.result!.reason);
 				if (this.opts.onRestoreVerified) {
 					await this.opts.onRestoreVerified(meta, signal);
-					if (signal?.aborted || this.result) throw new Error("aborted");
+					if (signal?.aborted || this.result) throw new Error(signal?.aborted ? "aborted" : this.result!.reason);
 				}
 				// Recompute restored monotonic clock AFTER streaming download & mount restoration so download
 				// duration never shifts the restored guest monotonic clock (neither CPU 0 nor secondary CPUs).

@@ -26,7 +26,7 @@ import type { GpuInit, GpuReply, GpuRequest } from "./gl-gpu.ts";
 import type { ExitKind } from "./kernel.ts";
 import type { FetchInit } from "./load.ts";
 import type { BootProgress, InstanceStats } from "./instance.ts";
-import type { KernelSnapshot } from "./snapshot.ts";
+import type { KernelSnapshot, RestoreSource, SnapshotSource } from "./snapshot.ts";
 import type { ProfileOptions, ProfileReport } from "./profile.ts";
 
 /**
@@ -134,11 +134,16 @@ export interface WorkerBootSpec {
 	 */
 	console?: SharedArrayBuffer;
 	/**
-	 * Resume this snapshot instead of booting (CreateKernelOptions.restore);
-	 * its memory is transferred. The worker builds the disks and devices from
-	 * the spec and checks them against it, as inline.
+	 * Resume this snapshot or streaming SnapshotSource instead of booting
+	 * (CreateKernelOptions.restore). A KernelSnapshot transfers its memory;
+	 * a SnapshotSource streams directly into WebAssembly.Memory inside the worker.
 	 */
-	restore?: KernelSnapshot;
+	restore?: RestoreSource;
+	/**
+	 * True when `disks`, `distro`, and/or a streaming `restore` were already
+	 * sent in an earlier `"prepare"` message to overlap opening with Wasm compile.
+	 */
+	prepared?: boolean;
 	/**
 	 * The vsock connections (`guestPort:hostPort`) the restored kernel keeps:
 	 * those of the host file systems the owner serves again (MountTable.restore()).
@@ -164,6 +169,11 @@ export interface WorkerExit {
 
 /** Owner -> worker. */
 export type ToWorker =
+	/**
+	 * Early preparation sent right after worker spawn while the owner compiles Wasm:
+	 * opens OPFS/HTTP/file disks and/or opens a streaming SnapshotSource in parallel.
+	 */
+	| { t: "prepare"; disks?: DiskSpec[]; distro?: DiskSpec; restore?: SnapshotSource }
 	| { t: "boot"; spec: WorkerBootSpec }
 	| { t: "input"; data: Uint8Array | string }
 	| { t: "resize"; cols: number; rows: number }

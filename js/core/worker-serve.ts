@@ -27,8 +27,9 @@
 // kernel. The message handlers below stay, for the frames' fallback and for
 // owners that send messages anyway.
 
-import { diskState, type DeviceRegistry, type DiskState } from "./devices.ts";
-import { bootWorkerKernel, type InstanceStats, type KernelInstance, type Platform } from "./instance.ts";
+import { closeDisk, diskState, type DeviceRegistry, type DiskState, type SkippedDisk } from "./devices.ts";
+import { openDisks, type DistroDisk } from "./distro.ts";
+import { bootWorkerKernel, type InstanceStats, type KernelInstance, type Platform, type PreparedBoot } from "./instance.ts";
 import type { ExitResult, Kernel } from "./kernel.ts";
 import { CowDisk, type BlockDevice } from "./block.ts";
 import { OpfsDisk } from "./opfs-disk.ts";
@@ -48,7 +49,7 @@ import { serialTransfer, type SerialDown } from "./serial.ts";
 import { btTransfer, type BtDown } from "./bluetooth.ts";
 import { usbTransfer, type UsbBackend, type UsbDeviceKey } from "./usb.ts";
 import { VirglGpuBackend, type GpuInit, type GpuLink, type GpuReply, type GpuRequest } from "./gl-gpu.ts";
-import { SnapshotCommitError, awakeTimeout, receivedSnapshot, sentSnapshot, snapshotTransfer, type KernelSnapshot, type SnapshotHoldDecision, type SnapshotOptions } from "./snapshot.ts";
+import { SnapshotCommitError, awakeTimeout, isKernelSnapshot, openSnapshotSource, receivedSnapshot, sentSnapshot, snapshotTransfer, type KernelSnapshot, type OpenedSnapshotSource, type SnapshotHoldDecision, type SnapshotOptions } from "./snapshot.ts";
 import { type FromWorker, type ToWorker, type WorkerBootSpec, type WorkerExit, type WorkerPort } from "./worker-protocol.ts";
 
 export interface ServeKernelOptions {
@@ -64,6 +65,8 @@ export interface ServeKernelOptions {
 	openUsb?: (key: UsbDeviceKey) => Promise<UsbBackend | undefined>;
 	/** Starts the profiler's time sampler thread (Platform.spawnSampler), from this worker. */
 	spawnSampler?: Platform["spawnSampler"];
+	/** Optional OPFS snapshot file opener override (Platform.openOpfs). */
+	openOpfs?: Platform["openOpfs"];
 }
 
 /** How long the exit waits for saves in flight before it is reported anyway (awake time: awakeTimeout()). */
@@ -238,6 +241,29 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 	let booting = false;
 	const abort = new AbortController();
 	const post = (msg: FromWorker, transfer?: ArrayBuffer[]) => port.post(msg, transfer);
+
+	// Early preparation ("prepare" message) overlapping disk/snapshot open with owner Wasm compile.
+	let preparedDisks: Promise<{ distro?: { disk: DistroDisk; owned: boolean }; disks: BlockDevice[]; skipped: SkippedDisk[] }> | undefined;
+	let preparedHasDistro = false;
+	let preparedSnapshot: Promise<OpenedSnapshotSource> | undefined;
+	let preparedKinds: string[] | undefined;
+	let resolvePreparedModule: ((m: WebAssembly.Module) => void) | undefined;
+	let rejectPreparedModule: ((e: unknown) => void) | undefined;
+	const cleanupPrepared = () => {
+		rejectPreparedModule?.(new Error("aborted"));
+		rejectPreparedModule = resolvePreparedModule = undefined;
+		const dp = preparedDisks;
+		const sp = preparedSnapshot;
+		preparedDisks = undefined;
+		preparedSnapshot = undefined;
+		if (dp) {
+			void dp.then((res) => {
+				if (res.distro?.owned) res.distro.disk.close();
+				for (const d of res.disks) void closeDisk(d);
+			}, () => {});
+		}
+		if (sp) void sp.then((o) => o.close().catch(() => {}), () => {});
+	};
 
 	// virtio-gpu 3D: the renderer runs on the owner (gl-gpu.ts); commands go
 	// there as "gpu" messages (posted from inside the notify import), the
@@ -423,14 +449,34 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 		// The tunnel of net.tailscale runs on the owner; its packets cross as messages.
 		if (spec.netTunnel) tunnel = new RemoteTunnel((packets) => post({ t: "tunnel", packets }, packets.map((p) => p.buffer as ArrayBuffer)), spec.netTunnel,
 			() => post({ t: "tunnel-reset" }));
-		kinds = (spec.disks ?? []).map((d) => d.kind);
+		kinds = (spec.prepared && preparedKinds) ? preparedKinds : (spec.disks ?? []).map((d) => d.kind);
 		displaySize = spec.display ?? false;
 		if (spec.sound) sound = soundSink(spec.sound, post);
 		if (spec.soundIn) soundIn = soundInSource(spec.soundIn, post);
 		if (spec.camera) camera = cameraSource(spec.camera, post);
 		if (spec.shared) shared = new SharedServer(spec.shared, post, (msg) => post({ t: "log", msg }));
-		const restore = spec.restore && receivedSnapshot(spec.restore);
+		const restore = spec.restore && (isKernelSnapshot(spec.restore) ? receivedSnapshot(spec.restore) : spec.restore);
 		spec.restore = undefined;
+		let prepared: PreparedBoot | undefined;
+		if (spec.prepared && (preparedDisks || preparedSnapshot)) {
+			const resMod = resolvePreparedModule;
+			const rejMod = rejectPreparedModule;
+			prepared = {
+				disks: preparedDisks,
+				hasDistro: preparedHasDistro,
+				snapshot: preparedSnapshot,
+				onModule: resMod,
+				onModuleError: rejMod,
+			};
+			preparedDisks = undefined;
+			preparedHasDistro = false;
+			preparedSnapshot = undefined;
+			preparedKinds = undefined;
+			resolvePreparedModule = rejectPreparedModule = undefined;
+			if (spec.kernel instanceof WebAssembly.Module) resMod?.(spec.kernel);
+		} else if (preparedDisks || preparedSnapshot) {
+			cleanupPrepared();
+		}
 		try {
 			vm = await bootWorkerKernel({
 				defaultKernel: () => { throw new BootError("boot", "the worker was not told where the kernel is"); },
@@ -439,6 +485,7 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 				spawnCpu: options.spawnCpu,
 				whyNoCpus: options.whyNoCpus,
 				spawnSampler: options.spawnSampler,
+				openOpfs: options.openOpfs,
 			}, {
 				disks: spec.disks,
 				distro: spec.distro,
@@ -487,7 +534,7 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 				log: (msg) => post({ t: "log", msg }),
 				onProgress: (p) => post({ t: "progress", p }),
 				signal: abort.signal,
-			});
+			}, prepared);
 		} catch (e) {
 			flush();
 			const stage = e instanceof BootError ? e.stage : "boot";
@@ -498,7 +545,7 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 		// The kernel's memory holds the snapshot now: the copy goes, so a restored tab does not keep
 		// the machine's memory twice. Not after a failed boot (the owner ends this worker then): a boot
 		// aborted while the kernel instantiated still loads the snapshot (Kernel.boot()).
-		if (restore) restore.memory = new Uint8Array(0);
+		if (restore && isKernelSnapshot(restore)) restore.memory = new Uint8Array(0);
 		instance = vm;
 		const shmDev = vm.kernel.shm;
 		if (spec.shm) {
@@ -584,6 +631,33 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 
 	port.listen((msg: ToWorker) => {
 		switch (msg.t) {
+		case "prepare":
+			if (!booting && !preparedDisks && !preparedSnapshot) {
+				const moduleP = new Promise<WebAssembly.Module>((res, rej) => {
+					resolvePreparedModule = res;
+					rejectPreparedModule = rej;
+				});
+				moduleP.catch(() => {});
+				if ((msg.disks && msg.disks.length) || msg.distro !== undefined) {
+					preparedHasDistro = msg.distro !== undefined;
+					preparedKinds = (msg.disks ?? []).map((d) => d.kind);
+					const devCtx = {
+						getModule: () => moduleP,
+						log: (m: string) => post({ t: "log", msg: m }),
+						onDiskError: (index: number, err: unknown) => {
+							const e = err as Error | undefined;
+							post({ t: "disk-error", index, error: { name: e?.name ?? "Error", message: e?.message ?? String(err), stack: e?.stack } });
+						},
+					};
+					preparedDisks = openDisks(msg.distro, msg.disks ?? [], options.devices, devCtx);
+					preparedDisks.catch(() => {});
+				}
+				if (msg.restore !== undefined) {
+					preparedSnapshot = openSnapshotSource(msg.restore, { signal: abort.signal, readFile: options.readFile, openOpfs: options.openOpfs });
+					preparedSnapshot.catch(() => {});
+				}
+			}
+			break;
 		case "boot":
 			if (!booting) {
 				booting = true;
@@ -694,10 +768,14 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 		}
 		case "stop":
 			if (instance) instance.stop({ code: msg.code, reason: msg.reason });
-			else abort.abort();
+			else {
+				abort.abort();
+				if (!booting) cleanupPrepared();
+			}
 			break;
 		case "abort":
 			abort.abort();
+			if (!booting) cleanupPrepared();
 			break;
 		case "evdev": {
 			const ev = instance?.evdev;

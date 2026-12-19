@@ -159,22 +159,45 @@ export class DistroDisk implements BlockDevice {
 	 * Wrap `inner` (a DistroDisk is returned as it is). `name` is for
 	 * messages (default: what its snapshot state says); `sha256`, the
 	 * image's SHA-256 in hex, replaces the underlying disk's stamp.
+	 * With `lazyOpen: true` and `identity` provided, skips reading the first
+	 * 64 KiB (zero network requests on open) and validates any `size=` field
+	 * in `identity` against `inner.size`.
 	 */
-	static async open(inner: BlockDevice, { name, log, sha256 }: { name?: string; log?: (msg: string) => void; sha256?: string } = {}): Promise<DistroDisk> {
+	static async open(inner: BlockDevice, { name, log, sha256, identity, lazyOpen = false }: { name?: string; log?: (msg: string) => void; sha256?: string; identity?: string; lazyOpen?: boolean } = {}): Promise<DistroDisk> {
 		if (inner instanceof DistroDisk) return inner;
 		name ??= stampOf(inner)?.name ?? "the distro image";
+		if (sha256 !== undefined && !/^[0-9a-f]{64}$/.test(sha256)) throw new Error(`${name}: sha256 must be 64 lowercase hex digits`);
+		if (lazyOpen) {
+			if (!identity || typeof identity !== "string") throw new Error(`${name}: lazyOpen requires identity`);
+			if (!Number.isSafeInteger(inner.size) || inner.size <= 0 || inner.size % 512 !== 0)
+				throw new Error(`${name}: lazyOpen requires disk size to be a positive safe integer multiple of 512 (got ${inner.size})`);
+			let fs: DistroInfo["fs"] = "erofs", uuid = "", lbl = "kwroot";
+			const m = /^distro (erofs|ext4) size=(\d+) uuid=([0-9a-fA-F]*) label=([^\s]*) head=([0-9a-fA-F]+)$/.exec(identity);
+			if (m) {
+				const idSize = Number(m[2]);
+				if (idSize !== inner.size)
+					throw new Error(`${name}: identity size ${idSize} does not match disk size ${inner.size}`);
+				fs = m[1] as DistroInfo["fs"];
+				uuid = m[3]!;
+				lbl = m[4]!;
+			} else {
+				const sm = /\bsize=(\d+)\b/.exec(identity);
+				if (sm && Number(sm[1]) !== inner.size)
+					throw new Error(`${name}: identity size ${sm[1]} does not match disk size ${inner.size}`);
+			}
+			return new DistroDisk(inner, { name, fs, label: lbl, uuid, size: inner.size, identity, ...(sha256 ? { sha256 } : {}) });
+		}
 		const head = new Uint8Array(Math.min(HEAD, inner.size));
 		const r = inner.read(0, [head]);
 		if (r instanceof Promise) await r;
 		const fs = probeDistro(head);
 		if (!fs) throw new Error(`${name} is neither an erofs nor an ext4 image`);
-		if (sha256 !== undefined && !/^[0-9a-f]{64}$/.test(sha256)) throw new Error(`${name}: sha256 must be 64 lowercase hex digits`);
 		if (fs.label !== "kwroot")
 			(log ?? ((m: string) => console.warn(m)))(`[host] distro: ${name} is labelled "${fs.label}", not "kwroot": the base initramfs will not find it`);
-		const identity = `distro ${fs.fs} size=${inner.size} uuid=${fs.uuid} label=${fs.label} head=${hash53(head)}`;
+		const computedIdentity = `distro ${fs.fs} size=${inner.size} uuid=${fs.uuid} label=${fs.label} head=${hash53(head)}`;
 		const h = readDistroHeader(head, inner.size);
 		const hint = h ? { distro: h.distro, image: h.image, prefetch: h.prefetch } : {};
-		return new DistroDisk(inner, { name, ...fs, size: inner.size, identity, ...(sha256 ? { sha256 } : {}), ...hint });
+		return new DistroDisk(inner, { name, ...fs, size: inner.size, identity: computedIdentity, ...(sha256 ? { sha256 } : {}), ...hint });
 	}
 
 	/** What an image over HTTP fetched (requests, bytes, the prefetch: HttpBaseStats); undefined for a file. */
@@ -257,7 +280,8 @@ export async function openDistro(src: DistroSource, registry: DeviceRegistry | u
 		throw e instanceof BootError ? new BootError(e.stage, `distro: ${e.message}`, { cause: e }) : new BootError("boot", `distro: ${(e as Error)?.message ?? e}`, { cause: e });
 	}
 	try {
-		return { disk: await DistroDisk.open(dev, { name, log: ctx.log, sha256: owned ? (item as { sha256?: string }).sha256 : undefined }), owned };
+		const spec = owned ? item as { sha256?: string; identity?: string; lazyOpen?: boolean } : undefined;
+		return { disk: await DistroDisk.open(dev, { name, log: ctx.log, sha256: spec?.sha256, identity: spec?.identity, lazyOpen: spec?.lazyOpen }), owned };
 	} catch (e) {
 		if (owned) try { (dev as { close?: () => void }).close?.(); } catch {}
 		throw new BootError("boot", `distro: ${(e as Error)?.message ?? e}`, { cause: e });

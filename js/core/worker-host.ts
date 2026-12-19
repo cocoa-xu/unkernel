@@ -45,7 +45,7 @@ import { ConsoleRing, ConsoleRingReader, newConsoleRing } from "./console-ring.t
 import { createSoundRing } from "./sound-ring.ts";
 import { createSoundInRing } from "./sound-in-ring.ts";
 import { ConsoleOutput, errorText } from "./output.ts";
-import { SHARED_SNAPSHOT_BYTES, SnapshotCommitError, newSnapshotMemory, receivedSnapshot, restoreSnapshotMemory, sentSnapshot, snapshotTransfer, type KernelSnapshot, type SnapshotOptions } from "./snapshot.ts";
+import { SHARED_SNAPSHOT_BYTES, SnapshotCommitError, isKernelSnapshot, isSnapshotSource, newSnapshotMemory, parseSnapshotHeader, receivedSnapshot, restoreSnapshotMemory, sentSnapshot, snapshotTransfer, type KernelSnapshot, type RestoreSource, type SnapshotOptions, type SnapshotSource } from "./snapshot.ts";
 import type { FromWorker, ToWorker, WorkerBootSpec, WorkerEndpoint, WorkerExit, WorkerSource } from "./worker-protocol.ts";
 
 /** How long stop() waits for the worker to confirm (it first lets saves in flight commit, up to 10 s) before it ends the worker anyway. */
@@ -92,23 +92,51 @@ function toWorkerDisks(specs: DiskSpec[], platform: Platform): [DiskSpec[], Arra
 }
 
 /**
- * A snapshot as it crosses to the worker: its memory in a buffer to
- * transfer. Copied (slice, then transferred: about 120-170 ms for 512 MiB,
- * where a structured clone took about 340 ms; Node 24, 2026-11-15), unless
- * `transfer`, which hands over the caller's buffer (it is detached then).
- * A shared memory (newSnapshotMemory) is posted as it is, never copied or
- * detached.
+ * A snapshot or SnapshotSource as it crosses to the worker:
+ * - KernelSnapshot: its memory transferred or sparse-copied (shared >= 2 GiB).
+ * - Uint8Array / ArrayBuffer: transferred (when `transfer`) or copied as encoded bytes (much smaller than decoded RAM).
+ * - ReadableStream: transferred directly to the worker.
+ * - URL source: relative URL resolved against the page before crossing.
+ * - OPFS source: path cloned as plain data so the worker opens FileSystemSyncAccessHandle directly.
  */
-function toWorkerRestore(s: KernelSnapshot | undefined, transfer: boolean): [KernelSnapshot | undefined, ArrayBuffer[]] {
+function toWorkerRestore(s: RestoreSource | undefined, transfer: boolean, platform: Platform): [RestoreSource | undefined, ArrayBuffer[]] {
 	if (!s) return [undefined, []];
-	const m = s.memory;
-	if (!(m.buffer instanceof ArrayBuffer)) return [sentSnapshot(s), []];
-	const whole = m.byteOffset === 0 && m.byteLength === m.buffer.byteLength;
-	if (transfer && whole && m.byteLength < SHARED_SNAPSHOT_BYTES) return [sentSnapshot(s), [m.buffer]];
-	// A sparse copy (shared from 2 GiB): the snapshot's zero pages stay untouched in it.
-	const memory = newSnapshotMemory(m.byteLength);
-	restoreSnapshotMemory(memory, m, 0);
-	return [sentSnapshot({ ...s, memory }), snapshotTransfer(memory)];
+	if (isKernelSnapshot(s)) {
+		const m = s.memory;
+		if (!(m.buffer instanceof ArrayBuffer)) return [sentSnapshot(s), []];
+		const whole = m.byteOffset === 0 && m.byteLength === m.buffer.byteLength;
+		if (transfer && whole && m.byteLength < SHARED_SNAPSHOT_BYTES) return [sentSnapshot(s), [m.buffer]];
+		// A sparse copy (shared from 2 GiB): the snapshot's zero pages stay untouched in it.
+		const memory = newSnapshotMemory(m.byteLength);
+		restoreSnapshotMemory(memory, m, 0);
+		return [sentSnapshot({ ...s, memory }), snapshotTransfer(memory)];
+	}
+	if (s instanceof Uint8Array) {
+		const whole = s.byteOffset === 0 && s.byteLength === s.buffer.byteLength;
+		if (transfer && whole && s.buffer instanceof ArrayBuffer) return [s, [s.buffer]];
+		const copy = s.slice();
+		return [copy, [copy.buffer]];
+	}
+	if (s instanceof ArrayBuffer) {
+		if (transfer) return [new Uint8Array(s), [s]];
+		const copy = new Uint8Array(s).slice();
+		return [copy, [copy.buffer]];
+	}
+	if (typeof ReadableStream === "function" && s instanceof ReadableStream) {
+		return [s, [s as unknown as ArrayBuffer]];
+	}
+	if ("kind" in s && s.kind === "url") {
+		if (!hasScheme(s.url)) {
+			const url = platform.absoluteUrl?.(s.url) ?? (typeof location === "object" && location?.href ? new URL(s.url, location.href).href : undefined);
+			if (!url) throw new BootError("download", `cannot resolve the relative snapshot URL ${s.url} for the worker`);
+			return [{ ...s, url }, []];
+		}
+		return [{ ...s }, []];
+	}
+	if ("kind" in s && s.kind === "opfs") {
+		return [{ ...s, path: typeof s.path === "string" ? s.path : [...s.path] }, []];
+	}
+	throw new BootError("boot", "snapshot: invalid restore source");
 }
 
 function hasScheme(s: string): boolean {
@@ -925,7 +953,7 @@ export class WorkerKernel implements KernelHandle {
 	 * boots: serve the snapshot's mounts again here (their 9p servers run on
 	 * this thread). Returns the connections the restored kernel keeps.
 	 */
-	async restoreMounts(snap: KernelSnapshot, list: ReturnType<typeof parseMounts>): Promise<string[]> {
+	async restoreMounts(snap: Pick<KernelSnapshot, "devices">, list: ReturnType<typeof parseMounts>): Promise<string[]> {
 		const { keep, rest } = await this.#mounts.restore(snap.devices?.vsock?.mounts, list);
 		this.#mountsLeft = rest;
 		return [...keep];
@@ -1244,7 +1272,11 @@ export class WorkerKernel implements KernelHandle {
 export async function createKernelInWorker(platform: Platform, opts: CreateKernelOptions & { compileInWorker?: boolean; shared?: boolean; transferRestore?: boolean }, progress: (p: BootProgress) => void, gpu?: GpuRenderer, mounts: ReturnType<typeof parseMounts> = [], cameraStore?: CameraFrameStore): Promise<WorkerKernel> {
 	const { signal } = opts;
 	const src = opts.kernel ?? platform.defaultKernel();
-	const compileHere = !opts.compileInWorker && !(src instanceof WebAssembly.Module);
+	// If cpus was omitted and restore is a streaming source (url/opfs/ReadableStream), let the worker read the header
+	// first to discover cpus so it compiles the right UP/SMP kernel.
+	const unknownCpusStream = opts.cpus === undefined && !!opts.restore && isSnapshotSource(opts.restore)
+		&& !(opts.restore instanceof Uint8Array) && !(opts.restore instanceof ArrayBuffer);
+	const compileHere = !opts.compileInWorker && !(src instanceof WebAssembly.Module) && !unknownCpusStream;
 	const log = opts.log ?? ((m: string) => console.error(m));
 	const canShare = opts.shared !== false && sharedMemoryAvailable();
 	if (opts.shared === true && !canShare)
@@ -1270,9 +1302,22 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 	});
 	// A snapshot's host file systems are served here again before the worker resumes the kernel.
 	let vsockKeep: string[] | undefined;
-	if (opts.restore?.devices?.vsock?.mounts?.mounts.length) {
+	let restoreMeta: Pick<KernelSnapshot, "devices"> | undefined;
+	if (opts.restore) {
+		if (isKernelSnapshot(opts.restore)) {
+			restoreMeta = opts.restore;
+		} else if (opts.restore instanceof Uint8Array || opts.restore instanceof ArrayBuffer) {
+			try {
+				restoreMeta = parseSnapshotHeader(opts.restore instanceof Uint8Array ? opts.restore : new Uint8Array(opts.restore));
+			} catch (e) {
+				vm.abandon((e as Error)?.message ?? String(e));
+				throw new BootError("boot", `snapshot: ${(e as Error)?.message ?? e}`, { cause: e });
+			}
+		}
+	}
+	if (restoreMeta?.devices?.vsock?.mounts?.mounts.length) {
 		try {
-			vsockKeep = await vm.restoreMounts(opts.restore, mounts);
+			vsockKeep = await vm.restoreMounts(restoreMeta, mounts);
 		} catch (e) {
 			vm.abandon((e as Error)?.message ?? String(e));
 			throw new BootError("boot", `snapshot: host file systems: ${(e as Error)?.message ?? e}`, { cause: e });
@@ -1283,6 +1328,24 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 	const inputAbort = opts.initrd == null ? undefined : new AbortController();
 	const inputSignal = inputAbort && signal ? AbortSignal.any([inputAbort.signal, signal]) : inputAbort?.signal ?? signal;
 	try {
+		// Overlap worker disk open (OPFS/IDB/HTTP/file) and streaming snapshot open with Wasm download/compile!
+		const [disks, diskTransfer] = toWorkerDisks((opts.disks ?? []) as DiskSpec[], platform);
+		// The distro as a spec, made here (a relative URL against this page) and read-only.
+		const distro = opts.distro === undefined ? undefined
+			: toWorkerDisks([typeof opts.distro === "string" || opts.distro instanceof URL
+				? distroSpecOf(opts.distro, platform.distroSpec) : readOnlySpec(opts.distro as DiskSpec)], platform)[0][0];
+		const earlyIsSource = !!opts.restore && isSnapshotSource(opts.restore);
+		const [earlyRestore, earlyRestoreTransfer] = earlyIsSource
+			? toWorkerRestore(opts.restore, !!opts.transferRestore, platform)
+			: [undefined, [] as ArrayBuffer[]];
+		const sentPrepare = disks.length > 0 || distro !== undefined || earlyRestore !== undefined;
+		if (sentPrepare && !signal?.aborted) {
+			endpoint.post(
+				{ t: "prepare", ...(disks.length ? { disks } : {}), ...(distro !== undefined ? { distro } : {}), ...(earlyRestore !== undefined ? { restore: earlyRestore as SnapshotSource } : {}) },
+				[...diskTransfer, ...earlyRestoreTransfer],
+			);
+		}
+
 		const prepareKernel = async (): Promise<[WorkerSource | WebAssembly.Module, ArrayBuffer[], number?]> => {
 			if (!compileHere) return toWorkerSource(src, platform, "kernel", progress, inputSignal);
 			const t0 = performance.now();
@@ -1299,12 +1362,9 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 		]);
 		if (initrd instanceof WebAssembly.Module) throw new BootError("download", "initrd: a WebAssembly.Module is not an initramfs");
 		if (signal?.aborted) throw new BootError("download", "aborted", { cause: signal.reason });
-		const [disks, diskTransfer] = toWorkerDisks((opts.disks ?? []) as DiskSpec[], platform);
-		// The distro as a spec, made here (a relative URL against this page) and read-only.
-		const distro = opts.distro === undefined ? undefined
-			: toWorkerDisks([typeof opts.distro === "string" || opts.distro instanceof URL
-				? distroSpecOf(opts.distro, platform.distroSpec) : readOnlySpec(opts.distro as DiskSpec)], platform)[0][0];
-		const [restore, restoreTransfer] = toWorkerRestore(opts.restore, !!opts.transferRestore);
+		const [restore, restoreTransfer] = earlyIsSource
+			? [undefined, [] as ArrayBuffer[]]
+			: toWorkerRestore(opts.restore, !!opts.transferRestore, platform);
 		// net.tailscale: the node runs here; the worker's NetStack passes its packets (attachTailscale()).
 		let net = opts.net as NetSpec | undefined;
 		if (net?.tailscale) {
@@ -1313,7 +1373,9 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 			delete net.tailscale;
 		}
 		spec = {
-			kernel, initrd, disks, distro, net, netTunnel: tailscale?.tunnelConfig(),
+			kernel, initrd,
+			...(sentPrepare ? { prepared: true } : { disks, distro }),
+			net, netTunnel: tailscale?.tunnelConfig(),
 			...(typeof kernel === "string" ? { kernelFetch: kernelFetchOf(opts) } : {}),
 			cmdline: opts.cmdline,
 			memoryMiB: opts.memoryMiB ?? platform.defaultMemoryMiB?.() ?? 2048,
@@ -1343,7 +1405,7 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 			vsockKeep,
 			profile: opts.profile === true ? {} : opts.profile || undefined,
 		};
-		transfer = [...kernelTransfer, ...initrdTransfer, ...diskTransfer, ...restoreTransfer];
+		transfer = [...kernelTransfer, ...initrdTransfer, ...(sentPrepare ? [] : diskTransfer), ...restoreTransfer];
 	} catch (e) {
 		inputAbort?.abort(e);
 		void tailscale?.close();
@@ -1379,8 +1441,8 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 	if (tailscale) vm.attachTailscale(tailscale, (opts.net as NetSpec).tailscale?.guestAddress !== false);
 	// transferRestore with shared memory: given up as a transferred buffer would be (detached), so
 	// what keeps the caller's options does not keep the machine's memory a second time.
-	const m = opts.restore?.memory;
-	if (opts.transferRestore && typeof SharedArrayBuffer === "function" && m?.buffer instanceof SharedArrayBuffer) opts.restore!.memory = new Uint8Array(0);
+	const m = opts.restore && isKernelSnapshot(opts.restore) ? opts.restore.memory : undefined;
+	if (opts.transferRestore && typeof SharedArrayBuffer === "function" && m?.buffer instanceof SharedArrayBuffer) (opts.restore as KernelSnapshot).memory = new Uint8Array(0);
 	await vm.started;
 	// Aborted after the worker's kernel started but before its "started" arrived here.
 	if (signal?.aborted) {

@@ -32,7 +32,7 @@ export function spawnWebWorker(): WorkerEndpoint {
 	w.addEventListener("message", revoke, { once: true });
 	w.addEventListener("error", revoke, { once: true });
 	return {
-		post: (msg, transfer) => w.postMessage(msg, transfer ?? []),
+		post: (msg, transfer) => w.postMessage(msg, (transfer ?? []) as Transferable[]),
 		listen(h) {
 			w.addEventListener("message", (e) => h.message(e.data));
 			w.addEventListener("messageerror", () => h.error(new Error("a message from the kernel worker could not be read (structured clone failed)")));

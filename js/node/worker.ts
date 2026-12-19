@@ -10,13 +10,13 @@
 // so the published package has no worker file to find and nothing for a
 // downstream bundler to resolve.
 
-import { Worker } from "node:worker_threads";
+import { Worker, type Transferable } from "node:worker_threads";
 import type { WorkerEndpoint } from "../core/worker-protocol.ts";
 
 export function spawnNodeWorker(): WorkerEndpoint {
 	const w = new Worker(new URL("./worker-entry.ts", import.meta.url));
 	return {
-		post: (msg, transfer) => w.postMessage(msg, transfer),
+		post: (msg, transfer) => w.postMessage(msg, transfer as readonly Transferable[] | undefined),
 		listen(h) {
 			w.on("message", h.message);
 			w.on("error", h.error);

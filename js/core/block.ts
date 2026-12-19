@@ -2035,3 +2035,9 @@ export class BaseDisk implements BlockDevice {
 		return { state: this.snapshotState(), done: Promise.resolve() };
 	}
 }
+
+/** @internal True if `d` is backed by an unprobed, unpinned `lazyOpen` HttpBase (no `sha256`, no `ignoreValidator`). */
+export function isUnpinnedLazyHttp(d: BlockDevice): boolean {
+	const base = (d as { base?: unknown }).base;
+	return base instanceof HttpBase && LAZY_UNPINNED_HTTP.has(base);
+}

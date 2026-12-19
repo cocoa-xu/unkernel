@@ -1931,6 +1931,21 @@ test("Re-gate B2+M4: HttpBase eager/lazy sha256 identity parity, unpinned lazy s
 		const ignored = await HttpBase.open(srv.url, { size, lazyOpen: true, ignoreValidator: true, identity: "spoofed-ignored" });
 		assert.equal(ignored.identity, `${srv.url} ${size} `);
 		assert.equal(new BaseDisk(ignored).snapshotState().identity, `base ${srv.url} ${size} `);
+
+		// DistroDisk.snapshotState() MUST NOT swallow BaseDisk's LAZY_UNPINNED_HTTP refusal!
+		const distroId = `distro erofs size=${size} uuid=${"0".repeat(32)} label=kwroot head=${"0".repeat(14)}`;
+		const lazyDistroUnpinned = await openNodeDistroDisk(srv.url, { size, identity: distroId, lazyOpen: true });
+		assert.throws(() => lazyDistroUnpinned.snapshotState(), /snapshot requires sha256, ignoreValidator: true, or a probed HTTP validator/);
+		assert.match(snapshotDiskMismatch([{ name: srv.url, identity: distroId, gen: 0 }], [lazyDistroUnpinned]) ?? "", /snapshot requires sha256/);
+		// With sha256: succeeds with 0 network requests
+		const reqBeforeDistro = srv.requests;
+		const lazyDistroSha = await openNodeDistroDisk(srv.url, { size, identity: distroId, sha256: sha, lazyOpen: true });
+		assert.equal(lazyDistroSha.snapshotState().stamp, `sha256=${sha}`);
+		assert.equal(srv.requests, reqBeforeDistro);
+		// After first probed read: latches server ETag and snapshotState() succeeds with real stamp
+		const probeBuf = new Uint8Array(4096);
+		await lazyDistroUnpinned.read(0, [probeBuf]);
+		assert.equal(lazyDistroUnpinned.snapshotState().stamp, `base ${srv.url} ${size} "etag-v1"`);
 	} finally {
 		await srv.close();
 	}

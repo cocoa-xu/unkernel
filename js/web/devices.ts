@@ -27,8 +27,7 @@ export const webDevices: DeviceRegistry = extendDevices(coreDevices, {
 			if (!spec.readOnly && spec.persist && spec.lazyOpen && !sha256 && !spec.ignoreValidator) {
 				throw new Error(`${spec.url}: lazyOpen on a persistent HTTP disk requires sha256 or ignoreValidator: true`);
 			}
-			const identity = ctx.index === -1 || (!sha256 && spec.identity?.startsWith("distro ")) ? undefined : spec.identity;
-			const opts = { chunkSize: spec.chunkSize, prefetch: spec.prefetch, ignoreValidator: spec.ignoreValidator, cacheTurns: spec.cacheTurns ?? true, size: spec.size, identity, sha256: spec.readOnly ? undefined : sha256, lazyOpen: spec.lazyOpen, cache: spec.cache, log: ctx.log };
+			const opts = { chunkSize: spec.chunkSize, prefetch: spec.prefetch, ignoreValidator: spec.ignoreValidator, cacheTurns: spec.cacheTurns ?? true, size: spec.size, sha256: spec.readOnly ? undefined : sha256, lazyOpen: spec.lazyOpen, cache: spec.cache, log: ctx.log };
 			if (spec.readOnly) return new BaseDisk(await HttpBase.open(spec.url, { ...opts, strict: true }), { sha256 });
 			const base = await HttpBase.open(spec.url, opts);
 			const store = spec.persist && typeof indexedDB !== "undefined" ? new IdbStore(spec.persist, { log: ctx.log }) : null;

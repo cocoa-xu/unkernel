@@ -44,7 +44,7 @@
 // without a header is read lazily, as before. The header is part of the
 // first 64 KiB, so it is part of the identity.
 
-import { F_RO, normalizeSha256, readDistroHeader, type BlockDevice, type DirectReadSpec, type DiskSnapshotState, type HttpBaseStats, type MaybePromise } from "./block.ts";
+import { F_RO, isUnpinnedLazyHttp, normalizeSha256, readDistroHeader, type BlockDevice, type DirectReadSpec, type DiskSnapshotState, type HttpBaseStats, type MaybePromise } from "./block.ts";
 import { DEVICE_SPEC_VERSION, buildDisks, closeDisk, isDiskSpec, type DeviceContext, type DeviceRegistry, type DiskSpec, type SkippedDisk } from "./devices.ts";
 import { BootError } from "./load.ts";
 
@@ -213,7 +213,17 @@ export class DistroDisk implements BlockDevice {
 	}
 
 	snapshotState(): DiskSnapshotState {
-		return { name: this.info.name, identity: this.info.identity, gen: 0, stamp: this.info.sha256 ? `sha256=${this.info.sha256}` : stampOf(this.inner)?.stamp };
+		if (this.info.sha256) {
+			return { name: this.info.name, identity: this.info.identity, gen: 0, stamp: `sha256=${this.info.sha256}` };
+		}
+		let stamp: string | undefined;
+		try {
+			const s = this.inner.snapshotState?.();
+			stamp = s ? (s.stamp ?? s.identity) : undefined;
+		} catch (e) {
+			if (isUnpinnedLazyHttp(this.inner)) throw e;
+		}
+		return { name: this.info.name, identity: this.info.identity, gen: 0, stamp };
 	}
 
 	snapshotSeal(): { state: DiskSnapshotState; done: Promise<void> } {

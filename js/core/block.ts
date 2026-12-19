@@ -596,6 +596,17 @@ function copyPart(out: Uint8Array, off: number, blk: Uint8Array, b: number, s: n
 	else out.set(blk.subarray(s - b * BLOCK, e - b * BLOCK), s - off);
 }
 
+/** Validate a 64-hex-digit SHA-256 digest and normalize to lowercase. */
+export function normalizeSha256(sha256: string | undefined, what = "disk"): string | undefined {
+	if (sha256 === undefined) return undefined;
+	if (typeof sha256 !== "string" || !/^[0-9a-fA-F]{64}$/.test(sha256))
+		throw new Error(`${what}: sha256 must be 64 hex digits`);
+	return sha256.toLowerCase();
+}
+
+/** Lazy-opened HttpBase instances without sha256 or ignoreValidator: unsafe for persistent CowDisk stores. */
+const LAZY_UNPINNED_HTTP = new WeakSet<HttpBase>();
+
 export interface CowDiskOptions {
 	/** Persistence for the overlay (loaded lazily after open()). */
 	store?: OverlayStore | null;
@@ -704,6 +715,9 @@ export class CowDisk implements BlockDevice {
 	 */
 	async open({ onMismatch = "clear" }: { onMismatch?: "clear" | "refuse" } = {}): Promise<this> {
 		if (!this.store) return this;
+		if (this.base instanceof HttpBase && LAZY_UNPINNED_HTTP.has(this.base)) {
+			throw new Error(`${this.base.url}: lazyOpen on a persistent CowDisk requires sha256 or ignoreValidator: true`);
+		}
 		const st = await this.store.open(this.base.identity ?? "", { onMismatch });
 		if (st.mismatch !== undefined) {
 			const e = new Error(`saved data belongs to "${st.mismatch}", expected "${this.base.identity ?? ""}"`);
@@ -1360,8 +1374,10 @@ export interface HttpBaseOptions {
 	 * total size when opening eagerly or on the first lazy HTTP response.
 	 */
 	size?: number;
-	/** Optional base identity override when `lazyOpen: true` (default `${url} ${size} `). */
+	/** Optional base identity override when `lazyOpen: true` (default `${url} ${size} `; ignored on eager open). */
 	identity?: string;
+	/** Optional expected SHA-256 hex digest (64 hex digits) to content-pin a `lazyOpen: true` HTTP base identity. */
+	sha256?: string;
 	/**
 	 * Skip the opening 256 KiB Range probe when `size` is provided: `open()` performs
 	 * zero network requests, and the first actual `read()` fetches only the requested
@@ -1428,7 +1444,8 @@ export class HttpBase implements DiskBase {
 	 * read() verifies `Content-Range` total length against `size` and fails
 	 * closed on any mismatch.
 	 */
-	static async open(url: string, { chunkSize = 256 * 1024, maxRequest = 4 * 1024 * 1024, readAhead = 4 * 1024 * 1024, strict = false, ignoreValidator = false, prefetch, background, cacheTurns = false, log, size: expectedSize, identity, lazyOpen = false, cache }: HttpBaseOptions = {}): Promise<HttpBase> {
+	static async open(url: string, { chunkSize = 256 * 1024, maxRequest = 4 * 1024 * 1024, readAhead = 4 * 1024 * 1024, strict = false, ignoreValidator = false, prefetch, background, cacheTurns = false, log, size: expectedSize, identity, sha256, lazyOpen = false, cache }: HttpBaseOptions = {}): Promise<HttpBase> {
+		const normSha = normalizeSha256(sha256, url);
 		if (expectedSize !== undefined && (!Number.isSafeInteger(expectedSize) || expectedSize <= 0 || expectedSize % 512 !== 0)) {
 			throw new Error(`${url}: size must be a positive safe integer multiple of 512 (got ${expectedSize})`);
 		}
@@ -1440,7 +1457,10 @@ export class HttpBase implements DiskBase {
 			b.url = url;
 			b.size = expectedSize;
 			if (log) b.log = log;
-			b.identity = identity ?? `${url} ${b.size} `;
+			b.identity = normSha
+				? `${url} ${b.size} sha256=${normSha}`
+				: (identity && !identity.startsWith("distro ") ? identity : `${url} ${b.size} `);
+			if (!normSha && !ignoreValidator) LAZY_UNPINNED_HTTP.add(b);
 			b.#ignoreValidator = ignoreValidator;
 			b.#lazyStrict = strict && !ignoreValidator;
 			b.#lazyUnprobed = true;
@@ -1477,7 +1497,7 @@ export class HttpBase implements DiskBase {
 		b.size = size;
 		if (log) b.log = log;
 		const validator = ignoreValidator ? "" : r.headers.get("etag") ?? r.headers.get("last-modified") ?? "";
-		b.identity = identity ?? `${url} ${b.size} ${validator}`;
+		b.identity = `${url} ${b.size} ${validator}`;
 		if (strict) b.validator = validator;
 		b.#seen = validator;
 		b.#ignoreValidator = ignoreValidator;
@@ -1604,13 +1624,25 @@ export class HttpBase implements DiskBase {
 			ok(r);
 			return r;
 		}
+		if (this.#cacheMode === "force-cache") {
+			const c = await fetch(url, { ...init, cache: "force-cache" });
+			try {
+				ok(c);
+				return c;
+			} catch {
+				void c.body?.cancel().catch(() => {});
+			}
+			const r = await fetch(url, { ...init, cache: "reload" });
+			ok(r);
+			return r;
+		}
 		if (this.#cacheMode) {
 			const r = await fetch(url, { ...init, cache: this.#cacheMode });
 			ok(r);
 			return r;
 		}
 		if (!this.#seen) {
-			const r = await fetch(url, init);
+			const r = await fetch(url, this.#lazyUnprobed ? { ...init, cache: "no-cache" } : init);
 			ok(r);
 			return r;
 		}
@@ -1618,7 +1650,9 @@ export class HttpBase implements DiskBase {
 		try {
 			ok(c);
 			return c;
-		} catch {}
+		} catch {
+			void c.body?.cancel().catch(() => {});
+		}
 		const r = await fetch(url, { ...init, cache: "reload" });
 		ok(r);
 		return r;
@@ -1952,7 +1986,7 @@ export class BaseDisk implements BlockDevice {
 	constructor(base: DiskBase, { sha256 }: { sha256?: string } = {}) {
 		this.base = base;
 		this.size = Math.floor(base.size / 512) * 512;
-		this.#sha256 = sha256?.toLowerCase();
+		this.#sha256 = normalizeSha256(sha256, base.identity || "disk");
 	}
 
 	/** The base's fetch counters (an HttpBase's, see HttpBaseStats), if it keeps any. */

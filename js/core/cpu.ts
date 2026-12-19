@@ -254,6 +254,7 @@ export async function runCpu(init: CpuInit, port: CpuPort, hooks: CpuHooks = {})
 				if (prev === cur) return;
 				cur = prev;
 			}
+			if (cur === GO_FAILED) return;
 		}
 		stopCpu0();
 	};
@@ -267,11 +268,14 @@ export async function runCpu(init: CpuInit, port: CpuPort, hooks: CpuHooks = {})
 	if (init.go && init.waitInit) {
 		const go = init.go;
 		const alive = setInterval(() => {}, 1 << 30);
-		while (Atomics.load(go, 0) === GO_WAIT_INIT) {
-			const w = Atomics.waitAsync(go, 0, GO_WAIT_INIT);
-			if (w.async) await w.value;
+		try {
+			while (Atomics.load(go, 0) === GO_WAIT_INIT) {
+				const w = Atomics.waitAsync(go, 0, GO_WAIT_INIT);
+				if (w.async) await w.value;
+			}
+		} finally {
+			clearInterval(alive);
 		}
-		clearInterval(alive);
 		if (Atomics.load(go, 0) === GO_FAILED) return;
 	}
 	// The start function initialises the data only while this reads 0
@@ -440,13 +444,16 @@ export async function runCpu(init: CpuInit, port: CpuPort, hooks: CpuHooks = {})
 		const go = init.go;
 		// A pending Atomics.waitAsync does not keep Node's worker alive: a timer does, meanwhile.
 		const alive = setInterval(() => {}, 1 << 30);
-		for (;;) {
-			const state = Atomics.load(go, 0);
-			if (state === GO_RUN || state === GO_FAILED) break;
-			const w = Atomics.waitAsync(go, 0, state);
-			if (w.async) await w.value;
+		try {
+			for (;;) {
+				const state = Atomics.load(go, 0);
+				if (state === GO_RUN || state === GO_FAILED) break;
+				const w = Atomics.waitAsync(go, 0, state);
+				if (w.async) await w.value;
+			}
+		} finally {
+			clearInterval(alive);
 		}
-		clearInterval(alive);
 		if (Atomics.load(go, 0) === GO_FAILED) return;
 		idle = Atomics.load(new BigInt64Array(go.buffer), 1);
 	}

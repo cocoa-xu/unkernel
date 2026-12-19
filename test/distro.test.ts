@@ -499,7 +499,15 @@ test("openDistroDisk({ sha256 }): the hash is the snapshot's stamp, so the same 
 		assert.equal(snapshotDiskMismatch(state, [disks[0]!]), null);
 		assert.match(snapshotDiskMismatch(state, [disks[1]!]) ?? "", /the snapshot knows this image by its SHA-256 \(\w{64}\): give that as the distro's sha256/);
 		assert.match(snapshotDiskMismatch(state, [disks[2]!]) ?? "", /is not the disk of the snapshot/);
-		await assert.rejects(openDistroDisk(b, { sha256: sha(b).toUpperCase() }), /sha256 must be 64 lowercase hex digits/);
+		const upper = await openDistroDisk(b, { sha256: sha(b).toUpperCase() });
+		try {
+			assert.equal(upper.snapshotState().stamp, `sha256=${sha(b)}`);
+			assert.equal(snapshotDiskMismatch(state, [upper]), null);
+		} finally {
+			upper.close();
+		}
+		await assert.rejects(openDistroDisk(b, { sha256: "z".repeat(64) }), /sha256 must be 64 hex digits/);
+		await assert.rejects(openDistroDisk(b, { sha256: "deadbeef" }), /sha256 must be 64 hex digits/);
 	} finally {
 		for (const d of [saved, ...disks]) d.close();
 	}

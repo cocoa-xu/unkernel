@@ -3,7 +3,7 @@
 // kwblk backends that need Node (see core/block.ts for the protocol).
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
-import { BaseDisk, CowDisk, F_FLUSH, FlushTracker, HttpBase, type BlockDevice, type DirectReadSpec, type DiskBase, type DiskSnapshotState } from "../core/block.ts";
+import { BaseDisk, CowDisk, F_FLUSH, FlushTracker, HttpBase, normalizeSha256, type BlockDevice, type DirectReadSpec, type DiskBase, type DiskSnapshotState } from "../core/block.ts";
 import { DistroDisk } from "../core/distro.ts";
 import { readKwsparse } from "../core/kwsparse.ts";
 import { readFd } from "./fd-read.ts";
@@ -65,7 +65,7 @@ export class FileDisk implements BlockDevice {
 	constructor(path: string, { readOnly = false, sha256 }: { readOnly?: boolean; sha256?: string } = {}) {
 		this.path = path;
 		this.readOnly = readOnly;
-		this.#sha256 = sha256?.toLowerCase();
+		this.#sha256 = normalizeSha256(sha256, path);
 		this.fd = fs.openSync(path, readOnly ? "r" : "r+");
 		this.size = sectors(fs.fstatSync(this.fd).size);
 		this.flags = F_FLUSH;
@@ -234,7 +234,7 @@ export async function openDisk(spec: string, { snapshot = false, readOnly = fals
  * `sha256` (the image's, hex) is the stamp a snapshot records (distro.ts).
  */
 export async function openDistroDisk(src: string, { prefetch, ignoreValidator, log, sha256, size, identity, lazyOpen, cache }: { prefetch?: number | false; ignoreValidator?: boolean; log?: (msg: string) => void; sha256?: string; size?: number; identity?: string; lazyOpen?: boolean; cache?: RequestCache } = {}): Promise<DistroDisk> {
-	const dev = /^https?:\/\//.test(src) ? new BaseDisk(await HttpBase.open(src, { strict: true, prefetch, ignoreValidator, log, size, identity, lazyOpen, cache })) : new FileDisk(src, { readOnly: true });
+	const dev = /^https?:\/\//.test(src) ? new BaseDisk(await HttpBase.open(src, { strict: true, prefetch, ignoreValidator, log, size, lazyOpen, cache })) : new FileDisk(src, { readOnly: true });
 	try {
 		return await DistroDisk.open(dev, { name: src, log, sha256, identity, lazyOpen });
 	} catch (e) {

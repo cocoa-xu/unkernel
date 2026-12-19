@@ -252,6 +252,11 @@ export interface KernelConfig {
 	/** @internal Platform hooks for opening a SnapshotSource (readFile, openOpfs). */
 	openSnapshotOpts?: OpenSnapshotOptions;
 	/**
+	 * @internal Called after snapshot memory, overlays, EOF, and SHA-256 have been
+	 * verified, right before clock sync, overlay loading, secondary CPU release, and `kw_resume()`.
+	 */
+	onRestoreVerified?: (meta: Pick<KernelSnapshot, "devices">, signal?: AbortSignal) => Promise<void> | void;
+	/**
 	 * CPUs to offer an SMP kernel (CONFIG_SMP), each one more instance of
 	 * the module in its own thread (spawnCpu). Default 1, at most MAX_CPUS.
 	 * A UP kernel ignores it (with a log line; Kernel.cpuLimit says so).
@@ -580,8 +585,7 @@ export class Kernel {
 			this.vsock.close();
 			this.shm.close();
 			for (const c of this.secondaries) c.terminate();
-			for (const c of this.standby.values()) c.ep.terminate();
-			this.standby.clear();
+			this.terminateStandby();
 		});
 		this.exports = undefined;
 		this.irqAddr = undefined;
@@ -1102,26 +1106,6 @@ export class Kernel {
 		return p;
 	}
 
-	/** Put a snapshot into the fresh instance's memory (boot(), KernelConfig.restore). */
-	loadSnapshot(s: KernelSnapshot): void {
-		if (s.version !== 1) throw new Error(`snapshot: unsupported version ${s.version}`);
-		if (!this.exports?.kw_resume) throw new Error("snapshot: this kernel cannot resume one (no kw_resume)");
-		if (s.fingerprint !== this.fingerprint)
-			throw new Error(`snapshot: saved by another kernel build ("${s.fingerprint}", this one is "${this.fingerprint}")`);
-		// Overwrites the data segments that instantiation applied; the
-		// kernel then enters at kw_resume, never at _start.
-		const end = this.exports._end;
-		restoreSnapshotMemory(this.u8(), s.memory, end instanceof WebAssembly.Global ? Number(end.value) : undefined);
-		// Requests raised before the snapshot are gone; a console of another
-		// size makes hvc_wasm read the new one.
-		const resized = !!this.consoleSize && this.consoleSize !== s.consoleSize;
-		this.dv().setUint32(this.irqAddr!, resized ? 1 << IRQ_CONSOLE : 0, true);
-		if (!this.consoleSize) this.consoleSize = s.consoleSize;
-		this.wasi.monoOffset = s.monotonicMs - performance.now();
-		this.wasi.lastMonoNs = Math.max(0, Math.round(s.monotonicMs * 1e6));
-		this.restoreDevices(s.devices ?? {});
-	}
-
 	/** Which devices this machine has, as a snapshot records them (DeviceSnapshots keys). */
 	devicesPresent(): Record<"display" | "sound" | "soundIn" | "camera" | "vsock" | "shm" | "network" | "gpu", boolean> {
 		return { display: this.display.enabled, sound: this.sound.enabled, soundIn: this.sound.captureEnabled, camera: this.camera.enabled, vsock: this.vsock.enabled, shm: this.shm.enabled, network: !!this.opts.net, gpu: !!this.gpu };
@@ -1612,12 +1596,15 @@ export class Kernel {
 				// Pre-warm secondary CPU worker startup while streaming/copying memory; workers wait on GO_WAIT_INIT
 				// and never touch memory or instantiate Wasm until releasePrewarmedCpus() runs after restore finishes.
 				this.prewarmCpus(true, true);
-				const end = this.exports._end;
-				const dstUsedEnd = end instanceof WebAssembly.Global ? Number(end.value) : undefined;
+				const end = this.exports._end instanceof WebAssembly.Global ? this.exports._end
+					: this.exports.__heap_base instanceof WebAssembly.Global ? this.exports.__heap_base
+					: undefined;
+				const dstUsedEnd = end ? Number(end.value) : undefined;
 				if (opened) {
 					const src = opened;
 					opened = undefined;
 					const restoredDisks = await src.restoreInto(this.u8(), dstUsedEnd, signal);
+					if (signal?.aborted || this.result) throw new Error("aborted");
 					restoreInput = src.input;
 					const seen = new Set<CowDisk>();
 					for (const [i, d] of this.block.disks.entries()) {
@@ -1636,14 +1623,25 @@ export class Kernel {
 					restoreSnapshotMemory(this.u8(), snap.memory, dstUsedEnd);
 					restoreInput = snap.input;
 				}
+				// createKernel() rejects an aborted/stopped boot: keep host mounts and disks untouched.
+				if (signal?.aborted || this.result) throw new Error("aborted");
+				if (this.opts.onRestoreVerified) {
+					await this.opts.onRestoreVerified(meta, signal);
+					if (signal?.aborted || this.result) throw new Error("aborted");
+				}
+				// Recompute restored monotonic clock AFTER streaming download & mount restoration so download
+				// duration never shifts the restored guest monotonic clock (neither CPU 0 nor secondary CPUs).
+				const restoreNs = Math.max(0, Math.round(meta.monotonicMs * 1e6));
+				this.wasi.monoOffset = meta.monotonicMs - performance.now();
+				this.wasi.lastMonoNs = restoreNs;
+				if (this.clockEpoch) this.clockEpoch[0] = performance.timeOrigin - this.wasi.monoOffset;
+				if (this.wasi.monoHigh) Atomics.store(this.wasi.monoHigh, 0, BigInt(restoreNs));
 				const resized = !!this.consoleSize && this.consoleSize !== meta.consoleSize;
 				this.dv().setUint32(this.irqAddr!, resized ? 1 << IRQ_CONSOLE : 0, true);
 				if (!this.consoleSize) this.consoleSize = meta.consoleSize;
 				this.restoreDevices(meta.devices ?? {});
 				// The memory holds it now: the Kernel does not keep the snapshot (nor the caller's config changed).
 				this.opts = { ...this.opts, restore: undefined };
-				// createKernel() rejects an aborted boot: then the disks stay as they were too.
-				if (signal?.aborted) throw new Error("aborted");
 				// Into the given disks: the caller's CowDisk objects and their options stay in use.
 				for (const l of loads) l?.disk.loadSnapshotOverlay(l.blocks);
 				loads = [];

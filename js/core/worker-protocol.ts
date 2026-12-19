@@ -26,6 +26,7 @@ import type { GpuInit, GpuReply, GpuRequest } from "./gl-gpu.ts";
 import type { ExitKind } from "./kernel.ts";
 import type { FetchInit } from "./load.ts";
 import type { BootProgress, InstanceStats } from "./instance.ts";
+import type { MountsSnapshot } from "./mounts.ts";
 import type { KernelSnapshot, RestoreSource, SnapshotSource } from "./snapshot.ts";
 import type { ProfileOptions, ProfileReport } from "./profile.ts";
 
@@ -247,7 +248,10 @@ export type ToWorker =
 	/** The owner's hold decision for snapshot `id` (after a successful commit): stop at the snapshot, or go on. */
 	| { t: "snapshot-release"; id: number; stop: boolean }
 	/** The profile so far (KernelHandle.profile()); answered by "profile-result" with the same id. */
-	| { t: "profile"; id: number };
+	| { t: "profile"; id: number }
+	/** Owner's reply to "restore-mounts": vsock connections to keep, or error message. */
+	| { t: "restore-mounts-result"; ok: true; keep: string[] }
+	| { t: "restore-mounts-result"; ok: false; error: string };
 
 /** Worker -> owner. Output, log and progress keep their order relative to "started" and "exit". */
 export type FromWorker =
@@ -353,6 +357,12 @@ export type FromWorker =
 	| { t: "snapshot-result"; id: number; ok: false; error: string; commitFailed?: boolean; timedOut?: boolean }
 	/** The answer to "profile" (undefined: no profile option, or the kernel had none). */
 	| { t: "profile-result"; id: number; report?: ProfileReport }
+	/**
+	 * Worker restore containing host file systems (`mounts`): sent AFTER snapshot memory,
+	 * overlays, EOF, and SHA-256 have been verified (before `kw_resume()`). The owner
+	 * validates and restores `mounts` on its thread and replies with `"restore-mounts-result"`.
+	 */
+	| { t: "restore-mounts"; mounts: MountsSnapshot }
 	/** Sent after every save in flight has settled, so the worker can be ended at once; with the profile option, its last report. */
 	| { t: "exit"; result: WorkerExit; stats: InstanceStats; disks: DiskState[]; profile?: ProfileReport };
 

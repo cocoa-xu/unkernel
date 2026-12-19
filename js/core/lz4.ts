@@ -212,7 +212,7 @@ export function lz4DecompressBlockJs(
 
 // ---------------------------------------------------------------------------
 // Self-contained WebAssembly LZ4 block decompressor.
-// Linear memory: 3 pages (192 KiB):
+// Linear memory: 2 pages (128 KiB):
 //   [0, 65536)      compressed input
 //   [65536, 131072) decompressed output
 // Every load/store is strictly guarded by unsigned comparisons against
@@ -462,7 +462,7 @@ function buildLz4WasmBytes(): Uint8Array {
 		0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
 		...sec(1, [1, 0x60, 2, I32, I32, 1, I32]),
 		...sec(3, [1, 0]),
-		...sec(5, [1, 1, 3, 3]),
+		...sec(5, [1, 1, 2, 2]),
 		...sec(7, [2, ...str("memory"), 0x02, 0, ...str("lz4"), 0x00, 0]),
 		...sec(10, [1, ...leb(body.length), ...body]),
 	]);
@@ -500,7 +500,7 @@ export function lz4DecompressScratch(
 	srcOff: number,
 	srcLen: number,
 	expectedLen: number,
-	fallbackDst: Uint8Array,
+	fallbackDst?: Uint8Array | (() => Uint8Array),
 ): Uint8Array {
 	if (
 		!Number.isSafeInteger(srcOff) || !Number.isSafeInteger(srcLen) || !Number.isSafeInteger(expectedLen) ||
@@ -515,8 +515,9 @@ export function lz4DecompressScratch(
 		if (got !== expectedLen) throw new Error(WASM_ERRORS[got] ?? `lz4: decompression failed (${got})`);
 		return w.dst.subarray(0, expectedLen);
 	}
-	lz4DecompressBlockJs(src, srcOff, srcLen, fallbackDst, 0, expectedLen);
-	return fallbackDst.subarray(0, expectedLen);
+	const dst = typeof fallbackDst === "function" ? fallbackDst() : (fallbackDst ?? new Uint8Array(expectedLen));
+	lz4DecompressBlockJs(src, srcOff, srcLen, dst, 0, expectedLen);
+	return dst.subarray(0, expectedLen);
 }
 
 /**

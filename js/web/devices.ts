@@ -23,15 +23,21 @@ import { IdbStore, openDataDisk } from "./disk.ts";
 export const webDevices: DeviceRegistry = extendDevices(coreDevices, {
 	disks: {
 		async http(spec: HttpDiskSpec, ctx: DeviceContext) {
-			const opts = { chunkSize: spec.chunkSize, prefetch: spec.prefetch, ignoreValidator: spec.ignoreValidator, cacheTurns: spec.cacheTurns ?? true, log: ctx.log };
+			const opts = { chunkSize: spec.chunkSize, prefetch: spec.prefetch, ignoreValidator: spec.ignoreValidator, cacheTurns: spec.cacheTurns ?? true, size: spec.size, identity: spec.identity, lazyOpen: spec.lazyOpen, cache: spec.cache, log: ctx.log };
 			if (spec.readOnly) return new BaseDisk(await HttpBase.open(spec.url, { ...opts, strict: true }), { sha256: spec.sha256 });
 			const base = await HttpBase.open(spec.url, opts);
 			const store = spec.persist && typeof indexedDB !== "undefined" ? new IdbStore(spec.persist, { log: ctx.log }) : null;
 			return new CowDisk(base, { store, log: ctx.log, onError: (e) => ctx.onDiskError(ctx.index, e) }).open({ onMismatch: "clear" });
 		},
 		async data(spec: DataDiskSpec, ctx: DeviceContext) {
-			const template = spec.template === "bundled" ? bundledBoot(ctx.module).datadisk : spec.template;
-			if (!template) throw new Error("no template (the kernel has no unkernel.datadisk section)");
+			const template = spec.template === "bundled"
+				? async () => {
+					const mod = ctx.module ?? (await ctx.getModule?.());
+					const bundled = mod && bundledBoot(mod).datadisk;
+					if (!bundled) throw new Error("no template (the kernel has no unkernel.datadisk section)");
+					return bundled;
+				}
+				: spec.template;
 			const common = { template, name: spec.name, version: spec.version, size: spec.size, log: ctx.log };
 			const opfs = spec.backend === "opfs";
 			if (spec.mode === "snapshot") {

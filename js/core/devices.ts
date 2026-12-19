@@ -61,6 +61,14 @@ export interface FileDiskSpec extends SpecCommon {
 	snapshot?: boolean;
 	/** As the distro image (CreateKernelOptions.distro): its SHA-256 (hex), the stamp a snapshot records (distro.ts); other disks ignore it. */
 	sha256?: string;
+	/** Expected image size in bytes (positive safe integer multiple of 512); required with `lazyOpen: true`. */
+	size?: number;
+	/** Expected disk/distro identity string for `lazyOpen: true` (required when attached as `distro` with `lazyOpen: true`). */
+	identity?: string;
+	/** Skip the opening 256 KiB Range probe when `size` (and `identity` for `distro`) is provided; performs 0 HTTP requests until first read(). */
+	lazyOpen?: boolean;
+	/** Optional HTTP fetch cache mode override (e.g. `"force-cache"` or `"default"` for sha256-pinned immutable URLs). */
+	cache?: RequestCache;
 }
 
 /** An image served over HTTP with Range support, read lazily, under a copy-on-write overlay. */
@@ -81,6 +89,14 @@ export interface HttpDiskSpec extends SpecCommon {
 	cacheTurns?: boolean;
 	/** As the distro image (CreateKernelOptions.distro): its SHA-256 (hex), the stamp a snapshot records (distro.ts); other disks ignore it. */
 	sha256?: string;
+	/** Expected image size in bytes (positive safe integer multiple of 512); required with `lazyOpen: true`. */
+	size?: number;
+	/** Expected disk/distro identity string for `lazyOpen: true` (required when attached as `distro` with `lazyOpen: true`). */
+	identity?: string;
+	/** Skip the opening 256 KiB Range probe when `size` (and `identity` for `distro`) is provided; performs 0 HTTP requests until first read(). */
+	lazyOpen?: boolean;
+	/** Optional HTTP fetch cache mode override (e.g. `"force-cache"` or `"default"` for sha256-pinned immutable URLs). */
+	cache?: RequestCache;
 }
 
 /** The persistent data disk (browsers: IndexedDB or OPFS; see js/web/disk.ts openDataDisk()). */
@@ -168,8 +184,10 @@ export type NetBackendSpec = NetSpec["backend"];
 
 /** What a factory gets besides its spec. */
 export interface DeviceContext {
-	/** The kernel module (for "bundled" templates). */
-	module: WebAssembly.Module;
+	/** The kernel module (for "bundled" templates), if already compiled. */
+	module?: WebAssembly.Module;
+	/** Lazy kernel module provider when disks open before Wasm compilation finishes. */
+	getModule?: () => Promise<WebAssembly.Module>;
 	log: (msg: string) => void;
 	/** A save of disk `index` failed (e.g. QuotaExceededError); the guest sees EIO for that flush. */
 	onDiskError: (index: number, error: unknown) => void;
@@ -186,7 +204,7 @@ export interface DeviceRegistry {
 export const coreDevices: DeviceRegistry = {
 	disks: {
 		async http(spec: HttpDiskSpec, ctx: DeviceContext) {
-			const opts = { chunkSize: spec.chunkSize, prefetch: spec.prefetch, ignoreValidator: spec.ignoreValidator, cacheTurns: spec.cacheTurns, log: ctx.log };
+			const opts = { chunkSize: spec.chunkSize, prefetch: spec.prefetch, ignoreValidator: spec.ignoreValidator, cacheTurns: spec.cacheTurns, size: spec.size, identity: spec.identity, lazyOpen: spec.lazyOpen, cache: spec.cache, log: ctx.log };
 			if (spec.readOnly) return new BaseDisk(await HttpBase.open(spec.url, { ...opts, strict: true }), { sha256: spec.sha256 });
 			return new CowDisk(await HttpBase.open(spec.url, opts), { log: ctx.log });
 		},

@@ -135,7 +135,9 @@ export interface MountsSnapshot {
  * are mounted after the restore, as at boot.
  */
 export function snapshotMountMismatch(saved: MountsSnapshot | undefined, given: Parsed[]): string | null {
-	for (const m of saved?.mounts ?? []) {
+	if (!Array.isArray(saved?.mounts)) return null;
+	for (const m of saved.mounts) {
+		if (!m || typeof m.path !== "string") return "invalid host file system entry in snapshot";
 		const g = given.find((x) => x.path === m.path);
 		if (!g) return `the snapshot has a host file system at ${m.path}, which this machine is not given (mounts)`;
 		if (!!g.opts.readOnly !== m.readOnly) return `the host file system at ${m.path} is ${m.readOnly ? "" : "not "}read-only in the snapshot`;
@@ -305,17 +307,23 @@ export class MountTable {
 	 */
 	async restore(saved: MountsSnapshot | undefined, given: Parsed[]): Promise<{ keep: Set<string>; rest: Parsed[] }> {
 		const keep = new Set<string>();
-		if (!saved?.mounts.length) return { keep, rest: given };
+		if (!Array.isArray(saved?.mounts) || !saved.mounts.length) return { keep, rest: given };
+		if (this.#down) throw new MountError("ECONNABORTED", "the kernel exited");
 		const vsock = this.#vsock;
 		if (!(vsock instanceof VsockHost)) throw new MountError("ENODEV", "host file systems in a snapshot need this instance's vsock host");
 		this.#server ??= serve9p(vsock, this.#log);
 		this.#server.next = Math.max(this.#server.next, saved.next);
 		for (const m of saved.mounts) {
+			if (this.#down) throw new MountError("ECONNABORTED", "the kernel exited");
 			const g = given.find((x) => x.path === m.path)!;
 			const conn = vsock.adopt(m.export.conn);
 			// The kernel's socket: guest port (the connection's remote end) : host port.
 			keep.add(`${m.export.conn.remotePort}:${m.export.conn.localPort}`);
 			const exp = await this.#server.restoreExport(toFs(g.fs), { readOnly: m.readOnly, timeout: g.opts.requestTimeout, inodes: m.inodes }, m.export, conn);
+			if (this.#down) {
+				exp.remove();
+				throw new MountError("ECONNABORTED", "the kernel exited");
+			}
 			const h = new MountHandle(this, exp, m.path, m.readOnly);
 			h.state = "mounted";
 			this.#mounts.set(m.path, h);

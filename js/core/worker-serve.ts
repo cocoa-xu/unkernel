@@ -27,9 +27,10 @@
 // kernel. The message handlers below stay, for the frames' fallback and for
 // owners that send messages anyway.
 
-import { closeDisk, diskState, type DeviceRegistry, type DiskState, type SkippedDisk } from "./devices.ts";
+import { diskState, type DeviceRegistry, type DiskState, type SkippedDisk } from "./devices.ts";
 import { openDisks, type DistroDisk } from "./distro.ts";
-import { bootWorkerKernel, type InstanceStats, type KernelInstance, type Platform, type PreparedBoot } from "./instance.ts";
+import { bootWorkerKernel, closePrepared, type InstanceStats, type KernelInstance, type Platform, type PreparedBoot } from "./instance.ts";
+import type { MountsSnapshot } from "./mounts.ts";
 import type { ExitResult, Kernel } from "./kernel.ts";
 import { CowDisk, type BlockDevice } from "./block.ts";
 import { OpfsDisk } from "./opfs-disk.ts";
@@ -249,20 +250,40 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 	let preparedKinds: string[] | undefined;
 	let resolvePreparedModule: ((m: WebAssembly.Module) => void) | undefined;
 	let rejectPreparedModule: ((e: unknown) => void) | undefined;
-	const cleanupPrepared = () => {
-		rejectPreparedModule?.(new Error("aborted"));
+	const cleanupPrepared = (err?: unknown): Promise<void> => {
+		const prep: PreparedBoot | undefined = (preparedDisks || preparedSnapshot || rejectPreparedModule) ? {
+			disks: preparedDisks,
+			hasDistro: preparedHasDistro,
+			snapshot: preparedSnapshot,
+			onModuleError: rejectPreparedModule,
+		} : undefined;
 		rejectPreparedModule = resolvePreparedModule = undefined;
-		const dp = preparedDisks;
-		const sp = preparedSnapshot;
 		preparedDisks = undefined;
+		preparedHasDistro = false;
 		preparedSnapshot = undefined;
-		if (dp) {
-			void dp.then((res) => {
-				if (res.distro?.owned) res.distro.disk.close();
-				for (const d of res.disks) void closeDisk(d);
-			}, () => {});
-		}
-		if (sp) void sp.then((o) => o.close().catch(() => {}), () => {});
+		preparedKinds = undefined;
+		return closePrepared(prep, undefined, prep?.snapshot, err ?? new Error("aborted"));
+	};
+	let restoreMountsWaiter: { resolve: (keep: string[]) => void; reject: (e: Error) => void } | undefined;
+	const requestRestoreMounts = (mounts: MountsSnapshot, signal?: AbortSignal): Promise<readonly string[]> => {
+		if (signal?.aborted || abort.signal.aborted) return Promise.reject(new Error("aborted"));
+		return new Promise<string[]>((resolve, reject) => {
+			const sig = signal && signal !== abort.signal ? AbortSignal.any([abort.signal, signal]) : abort.signal;
+			const cleanup = () => {
+				restoreMountsWaiter = undefined;
+				sig.removeEventListener("abort", onAbort);
+			};
+			const onAbort = () => {
+				cleanup();
+				reject(new Error("aborted"));
+			};
+			restoreMountsWaiter = {
+				resolve: (keep) => { cleanup(); resolve(keep); },
+				reject: (err) => { cleanup(); reject(err); },
+			};
+			sig.addEventListener("abort", onAbort, { once: true });
+			post({ t: "restore-mounts", mounts });
+		});
 	};
 
 	// virtio-gpu 3D: the renderer runs on the owner (gl-gpu.ts); commands go
@@ -446,38 +467,41 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 
 	const boot = async (spec: WorkerBootSpec) => {
 		let vm: KernelInstance;
-		// The tunnel of net.tailscale runs on the owner; its packets cross as messages.
-		if (spec.netTunnel) tunnel = new RemoteTunnel((packets) => post({ t: "tunnel", packets }, packets.map((p) => p.buffer as ArrayBuffer)), spec.netTunnel,
-			() => post({ t: "tunnel-reset" }));
-		kinds = (spec.prepared && preparedKinds) ? preparedKinds : (spec.disks ?? []).map((d) => d.kind);
-		displaySize = spec.display ?? false;
-		if (spec.sound) sound = soundSink(spec.sound, post);
-		if (spec.soundIn) soundIn = soundInSource(spec.soundIn, post);
-		if (spec.camera) camera = cameraSource(spec.camera, post);
-		if (spec.shared) shared = new SharedServer(spec.shared, post, (msg) => post({ t: "log", msg }));
-		const restore = spec.restore && (isKernelSnapshot(spec.restore) ? receivedSnapshot(spec.restore) : spec.restore);
-		spec.restore = undefined;
 		let prepared: PreparedBoot | undefined;
-		if (spec.prepared && (preparedDisks || preparedSnapshot)) {
-			const resMod = resolvePreparedModule;
-			const rejMod = rejectPreparedModule;
-			prepared = {
-				disks: preparedDisks,
-				hasDistro: preparedHasDistro,
-				snapshot: preparedSnapshot,
-				onModule: resMod,
-				onModuleError: rejMod,
-			};
-			preparedDisks = undefined;
-			preparedHasDistro = false;
-			preparedSnapshot = undefined;
-			preparedKinds = undefined;
-			resolvePreparedModule = rejectPreparedModule = undefined;
-			if (spec.kernel instanceof WebAssembly.Module) resMod?.(spec.kernel);
-		} else if (preparedDisks || preparedSnapshot) {
-			cleanupPrepared();
-		}
+		let handedPrepared = false;
+		let restore: ReturnType<typeof receivedSnapshot> | WorkerBootSpec["restore"];
 		try {
+			// The tunnel of net.tailscale runs on the owner; its packets cross as messages.
+			if (spec.netTunnel) tunnel = new RemoteTunnel((packets) => post({ t: "tunnel", packets }, packets.map((p) => p.buffer as ArrayBuffer)), spec.netTunnel,
+				() => post({ t: "tunnel-reset" }));
+			kinds = (spec.prepared && preparedKinds) ? preparedKinds : (spec.disks ?? []).map((d) => d.kind);
+			displaySize = spec.display ?? false;
+			if (spec.sound) sound = soundSink(spec.sound, post);
+			if (spec.soundIn) soundIn = soundInSource(spec.soundIn, post);
+			if (spec.camera) camera = cameraSource(spec.camera, post);
+			if (spec.shared) shared = new SharedServer(spec.shared, post, (msg) => post({ t: "log", msg }));
+			restore = spec.restore && (isKernelSnapshot(spec.restore) ? receivedSnapshot(spec.restore) : spec.restore);
+			spec.restore = undefined;
+			if (spec.prepared && (preparedDisks || preparedSnapshot)) {
+				const resMod = resolvePreparedModule;
+				const rejMod = rejectPreparedModule;
+				prepared = {
+					disks: preparedDisks,
+					hasDistro: preparedHasDistro,
+					snapshot: preparedSnapshot,
+					onModule: resMod,
+					onModuleError: rejMod,
+				};
+				preparedDisks = undefined;
+				preparedHasDistro = false;
+				preparedSnapshot = undefined;
+				preparedKinds = undefined;
+				resolvePreparedModule = rejectPreparedModule = undefined;
+				if (spec.kernel instanceof WebAssembly.Module) resMod?.(spec.kernel);
+			} else if (preparedDisks || preparedSnapshot) {
+				await cleanupPrepared();
+			}
+			handedPrepared = true;
 			vm = await bootWorkerKernel({
 				defaultKernel: () => { throw new BootError("boot", "the worker was not told where the kernel is"); },
 				readFile: options.readFile,
@@ -523,7 +547,7 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 				soundIn: soundIn ?? false,
 				camera: camera ?? false,
 				// The protocol (VsockHost) runs on the owner; this side passes the packets.
-				vsock: spec.vsock ? { raw: { onPacket: onVsockPacket, onInit: (guestCid, rxMax) => post({ t: "vsock-ready", guestCid, rxMax }), keep: spec.vsockKeep } } : false,
+				vsock: spec.vsock ? { raw: { onPacket: onVsockPacket, onInit: (guestCid, rxMax) => post({ t: "vsock-ready", guestCid, rxMax }), keep: spec.vsockKeep, restoreMounts: requestRestoreMounts } } : false,
 				shm: !!spec.shm,
 				serial: spec.serial ? { ports: spec.serial, raw: { send: onSerial } } : false,
 				bluetooth: spec.bluetooth ? { raw: { send: onBt } } : false,
@@ -536,6 +560,10 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 				signal: abort.signal,
 			}, prepared);
 		} catch (e) {
+			if (!handedPrepared) {
+				if (prepared) await closePrepared(prepared, undefined, prepared.snapshot, e);
+				else if (preparedDisks || preparedSnapshot) await cleanupPrepared(e);
+			}
 			flush();
 			const stage = e instanceof BootError ? e.stage : "boot";
 			const message = (e as Error)?.message ?? String(e);
@@ -766,16 +794,23 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 			else void instance.profile().then((report) => post({ t: "profile-result", id, report }));
 			break;
 		}
+		case "restore-mounts-result": {
+			const w = restoreMountsWaiter;
+			if (!w) break;
+			if (msg.ok) w.resolve(msg.keep);
+			else w.reject(new BootError("boot", msg.error));
+			break;
+		}
 		case "stop":
 			if (instance) instance.stop({ code: msg.code, reason: msg.reason });
 			else {
 				abort.abort();
-				if (!booting) cleanupPrepared();
+				if (!booting) void cleanupPrepared();
 			}
 			break;
 		case "abort":
 			abort.abort();
-			if (!booting) cleanupPrepared();
+			if (!booting) void cleanupPrepared();
 			break;
 		case "evdev": {
 			const ev = instance?.evdev;

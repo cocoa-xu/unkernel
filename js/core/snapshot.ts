@@ -17,7 +17,7 @@
 // terminal sessions (tty.ts) do: the guest keeps them through that reset,
 // and the snapshot lists them (`ttys`) for attach().
 
-import { CowDisk, decodeOverlay, encodeOverlay, isReadOnlyDisk, type BlockDevice, type DiskSnapshotState } from "./block.ts";
+import { CowDisk, MAX_DEVS, decodeOverlay, encodeOverlay, isReadOnlyDisk, type BlockDevice, type DiskSnapshotState } from "./block.ts";
 import type { CameraSnapshot } from "./camera.ts";
 import { MAX_CPUS } from "./cpu.ts";
 import type { DisplaySnapshot } from "./display.ts";
@@ -438,13 +438,6 @@ function isZeroChunk(mem: Uint8Array, off: number): boolean {
 	return true;
 }
 
-function isZeroPage(mem: Uint8Array, off: number): boolean {
-	const words = new Int32Array(mem.buffer, mem.byteOffset + off, PAGE / 4);
-	for (let i = 0; i < words.length; i += 8)
-		if (words[i]! | words[i + 1]! | words[i + 2]! | words[i + 3]! | words[i + 4]! | words[i + 5]! | words[i + 6]! | words[i + 7]!) return false;
-	return true;
-}
-
 function isZeroUnindexedChunk(mem: Uint8Array, off: number): boolean {
 	return isZeroBytes(mem, off, CHUNK);
 }
@@ -486,7 +479,7 @@ export function restoreSnapshotMemory(dst: Uint8Array, src: Uint8Array, dstUsedE
 	// With a chunk map, scan just the marked pages and keep the cheap JS exit.
 	const isZero = !known && hasSimd() ? isZeroUnindexedChunk : isZeroChunk;
 	const used = new Uint8Array(src.byteLength / CHUNK);
-	const clearEnd = Math.min(dstUsedEnd, dst.byteLength);
+	const clearEnd = Number.isFinite(dstUsedEnd) ? Math.min(Math.max(0, dstUsedEnd), dst.byteLength) : dst.byteLength;
 	let runStart = -1;
 	const flush = (end: number) => {
 		if (runStart >= 0) dst.set(src.subarray(runStart, end), runStart);
@@ -628,7 +621,7 @@ export function isSnapshotSource(x: unknown): x is SnapshotSource {
 	if (k === "url") return typeof (x as { url?: unknown }).url === "string";
 	if (k === "opfs") {
 		const p = (x as { path?: unknown }).path;
-		return typeof p === "string" || Array.isArray(p);
+		return typeof p === "string" || (Array.isArray(p) && p.every((s) => typeof s === "string"));
 	}
 	return false;
 }
@@ -779,7 +772,9 @@ function parseHeaderJson(magic: string, headerBytes: Uint8Array): SnapshotHeader
 			throw new Error(`snapshot: invalid cpus ${String(h.cpus)}`);
 		cpus = h.cpus;
 	}
-	const monotonicMs = typeof h.monotonicMs === "number" && Number.isFinite(h.monotonicMs) ? h.monotonicMs : 0;
+	if (h.monotonicMs !== undefined && (typeof h.monotonicMs !== "number" || !Number.isFinite(h.monotonicMs) || h.monotonicMs < 0))
+		throw new Error(`snapshot: invalid monotonicMs ${String(h.monotonicMs)}`);
+	const monotonicMs = typeof h.monotonicMs === "number" ? h.monotonicMs : 0;
 	const consoleSize = typeof h.consoleSize === "number" && Number.isInteger(h.consoleSize) && h.consoleSize >= 0 ? h.consoleSize : 0;
 	const freeBytes = typeof h.freeBytes === "number" && Number.isSafeInteger(h.freeBytes) && h.freeBytes >= 0 ? h.freeBytes : 0;
 	const inputBytes = h.inputBytes;
@@ -816,13 +811,24 @@ function parseHeaderJson(magic: string, headerBytes: Uint8Array): SnapshotHeader
 		}
 	}
 
+	if (h.disks !== undefined && !Array.isArray(h.disks))
+		throw new Error("snapshot: invalid disks list");
 	const rawDisks: HeaderDiskState[] = Array.isArray(h.disks) ? (h.disks as HeaderDiskState[]) : [];
+	if (rawDisks.length > MAX_DEVS)
+		throw new Error(`snapshot: too many disks (${rawDisks.length}, max ${MAX_DEVS})`);
 	let hasOverlay = false;
+	let totalOverlayBytes = 0;
 	for (const d of rawDisks) {
-		if (!d || typeof d !== "object") throw new Error("snapshot: invalid disk entry");
+		if (!d || typeof d !== "object" || Array.isArray(d)) throw new Error("snapshot: invalid disk entry");
+		if ("overlay" in d && (d as { overlay?: unknown }).overlay !== undefined)
+			throw new Error("snapshot: unexpected inline disk overlay in header");
 		if (d.overlayBytes !== undefined) {
+			if (ver === 1) throw new Error("snapshot: disk overlay not allowed in version 1");
 			if (!Number.isSafeInteger(d.overlayBytes) || d.overlayBytes <= 0 || d.overlayBytes > MAX_OVERLAY_BYTES)
 				throw new Error("snapshot: invalid disk overlay length");
+			totalOverlayBytes += d.overlayBytes;
+			if (totalOverlayBytes > MAX_OVERLAY_BYTES)
+				throw new Error("snapshot: total disk overlay length exceeds limit");
 			hasOverlay = true;
 		}
 	}
@@ -939,7 +945,7 @@ class SyncFileCursor implements SnapshotCursor {
 	#file: OpfsSyncFile;
 	#fileSize: number;
 	#filePos = 0;
-	#slab = new Uint8Array(OPFS_SLAB_BYTES);
+	#slab: Uint8Array;
 	#bufPos = 0;
 	#bufEnd = 0;
 	#closed = false;
@@ -948,7 +954,11 @@ class SyncFileCursor implements SnapshotCursor {
 
 	constructor(file: OpfsSyncFile, size?: number, expectedSha?: string) {
 		this.#file = file;
-		this.#fileSize = size ?? file.getSize();
+		const resolvedSize = size !== undefined ? size : file.getSize();
+		if (typeof resolvedSize !== "number" || !Number.isSafeInteger(resolvedSize) || resolvedSize < 0)
+			throw new RangeError(`snapshot: invalid OPFS file size ${String(resolvedSize)}`);
+		this.#fileSize = resolvedSize;
+		this.#slab = new Uint8Array(Math.min(OPFS_SLAB_BYTES, Math.max(4096, resolvedSize)));
 		this.#expectedSha = expectedSha;
 		this.#sha = expectedSha ? new IncrementalSha256() : null;
 	}
@@ -962,8 +972,9 @@ class SyncFileCursor implements SnapshotCursor {
 		if (remain <= 0) return 0;
 		const want = Math.min(this.#slab.byteLength, remain);
 		const view = want === this.#slab.byteLength ? this.#slab : this.#slab.subarray(0, want);
-		const n = this.#file.read(view, { at: this.#filePos });
-		if (n <= 0) return 0;
+		const raw = this.#file.read(view, { at: this.#filePos });
+		if (raw <= 0) return 0;
+		const n = Math.min(raw, want);
 		this.#filePos += n;
 		this.#bufPos = 0;
 		this.#bufEnd = n;
@@ -1038,6 +1049,31 @@ class StreamCursor implements SnapshotCursor {
 		return true;
 	}
 
+	async #readWithSignal(signal?: AbortSignal): Promise<ReadableStreamReadResult<Uint8Array>> {
+		if (!signal) return this.#reader.read();
+		if (signal.aborted) {
+			void this.#reader.cancel(signal.reason).catch(() => {});
+			throw new Error("aborted");
+		}
+		let onAbort: (() => void) | undefined;
+		const abortP = new Promise<never>((_, reject) => {
+			onAbort = () => {
+				reject(new Error("aborted"));
+				void this.#reader.cancel(signal.reason).catch(() => {});
+			};
+			signal.addEventListener("abort", onAbort, { once: true });
+		});
+		const readP = this.#reader.read();
+		readP.catch(() => {});
+		try {
+			const res = await Promise.race([abortP, readP]);
+			if (signal.aborted) throw new Error("aborted");
+			return res;
+		} finally {
+			if (onAbort) signal.removeEventListener("abort", onAbort);
+		}
+	}
+
 	async readExactInto(dst: Uint8Array, off: number, len: number, signal?: AbortSignal): Promise<void> {
 		let written = 0;
 		while (written < len) {
@@ -1054,7 +1090,7 @@ class StreamCursor implements SnapshotCursor {
 				}
 				continue;
 			}
-			const { done, value } = await this.#reader.read();
+			const { done, value } = await this.#readWithSignal(signal);
 			if (done) {
 				this.#eof = true;
 				throw new Error("snapshot: unexpected end of stream");
@@ -1077,7 +1113,7 @@ class StreamCursor implements SnapshotCursor {
 		if (this.#eof) return;
 		for (;;) {
 			if (signal?.aborted) throw new Error("aborted");
-			const { done, value } = await this.#reader.read();
+			const { done, value } = await this.#readWithSignal(signal);
 			if (done) {
 				this.#eof = true;
 				return;
@@ -1106,7 +1142,7 @@ class StreamCursor implements SnapshotCursor {
 
 interface OpfsFileHandleLike {
 	getFile(): Promise<File>;
-	createSyncAccessHandle?(): Promise<OpfsSyncFile>;
+	createSyncAccessHandle?(opts?: { mode?: "readwrite" | "read-only" | "readwrite-unsafe" }): Promise<OpfsSyncFile>;
 }
 interface OpfsDirHandleLike {
 	getDirectoryHandle(name: string, o?: { create?: boolean }): Promise<OpfsDirHandleLike>;
@@ -1114,12 +1150,21 @@ interface OpfsDirHandleLike {
 }
 
 function parseOpfsPath(path: string | readonly string[]): string[] {
-	const raw = typeof path === "string" ? path.split("/") : [...path];
-	const segs = raw.filter((s) => s.length > 0);
-	if (!segs.length) throw new Error("snapshot: OPFS path must not be empty");
-	for (const s of segs) {
-		if (s === "." || s === ".." || s.includes("/") || s.includes("\\"))
-			throw new Error(`snapshot: invalid OPFS path segment "${s}"`);
+	if (typeof path === "string") {
+		if (!path.length) throw new Error("snapshot: OPFS path must not be empty");
+		const segs = path.split("/");
+		for (const s of segs) {
+			if (!s.length || s === "." || s === ".." || s.includes("\\") || /[\x00-\x1f\x7f]/.test(s))
+				throw new Error(`snapshot: invalid OPFS path segment ${JSON.stringify(s)}`);
+		}
+		return segs;
+	}
+	if (!Array.isArray(path) || !path.length) throw new Error("snapshot: OPFS path must not be empty");
+	const segs: string[] = [];
+	for (const s of path) {
+		if (typeof s !== "string" || !s.length || s === "." || s === ".." || s.includes("/") || s.includes("\\") || /[\x00-\x1f\x7f]/.test(s))
+			throw new Error(`snapshot: invalid OPFS path segment ${JSON.stringify(s)}`);
+		segs.push(s);
 	}
 	return segs;
 }
@@ -1132,7 +1177,21 @@ async function openOpfsNative(segments: readonly string[]): Promise<OpfsSnapshot
 		dir = await dir.getDirectoryHandle(segments[i]!, { create: false });
 	const fh = await dir.getFileHandle(segments.at(-1)!, { create: false });
 	if (typeof fh.createSyncAccessHandle === "function") {
-		return { kind: "sync", file: await fh.createSyncAccessHandle() };
+		try {
+			return { kind: "sync", file: await fh.createSyncAccessHandle({ mode: "read-only" }) };
+		} catch (e) {
+			const name = (e as { name?: string })?.name;
+			if (name === "TypeError") {
+				try {
+					return { kind: "sync", file: await fh.createSyncAccessHandle() };
+				} catch (e2) {
+					const name2 = (e2 as { name?: string })?.name;
+					if (name2 !== "NoModificationAllowedError" && name2 !== "TypeError") throw e2;
+				}
+			} else if (name !== "NoModificationAllowedError") {
+				throw e;
+			}
+		}
 	}
 	const file = await fh.getFile();
 	return { kind: "stream", stream: file.stream() as ReadableStream<Uint8Array> };
@@ -1149,11 +1208,46 @@ function scatterPages(src: Uint8Array, pageIdxs: Uint32Array, pageCount: number,
 		const startIdx = pageIdxs[j]!;
 		let end = j + 1;
 		while (end < pageCount && pageIdxs[end] === startIdx + (end - j)) end++;
-		const runPages = end - j;
 		dst.set(src.subarray(j * PAGE, end * PAGE), startIdx * PAGE);
 		j = end;
-		void runPages;
 	}
+}
+
+const OVERLAY_INCREMENTAL_THRESHOLD = 1048576; // 1 MiB
+
+async function readOverlayBytes(cursor: SnapshotCursor, overlayBytes: number, sig?: AbortSignal): Promise<Uint8Array> {
+	const rem = cursor.remaining?.();
+	if (rem !== undefined) {
+		if (overlayBytes > rem) throw new Error("snapshot: invalid disk overlay length");
+		const ovBuf = new Uint8Array(overlayBytes);
+		await cursor.readExactInto(ovBuf, 0, overlayBytes, sig);
+		return ovBuf;
+	}
+	if (overlayBytes <= OVERLAY_INCREMENTAL_THRESHOLD) {
+		const ovBuf = new Uint8Array(overlayBytes);
+		await cursor.readExactInto(ovBuf, 0, overlayBytes, sig);
+		return ovBuf;
+	}
+	// Unknown stream length & large declared overlayBytes: read incrementally
+	// so an unverified/truncated header cannot pre-allocate 512 MiB upfront.
+	const parts: Uint8Array[] = [];
+	let got = 0;
+	let chunkCap = 65536;
+	while (got < overlayBytes) {
+		const want = Math.min(chunkCap, overlayBytes - got);
+		const chunk = new Uint8Array(want);
+		await cursor.readExactInto(chunk, 0, want, sig);
+		parts.push(chunk);
+		got += want;
+		if (chunkCap < 4 * 1024 * 1024) chunkCap *= 2;
+	}
+	const ovBuf = new Uint8Array(overlayBytes);
+	let off = 0;
+	for (const p of parts) {
+		ovBuf.set(p, off);
+		off += p.byteLength;
+	}
+	return ovBuf;
 }
 
 /**
@@ -1162,6 +1256,7 @@ function scatterPages(src: Uint8Array, pageIdxs: Uint32Array, pageCount: number,
  * pages directly into `WebAssembly.Memory`.
  */
 export async function openSnapshotSource(source: SnapshotSource, opts: OpenSnapshotOptions = {}): Promise<OpenedSnapshotSource> {
+	if (opts.signal?.aborted) throw new Error("aborted");
 	let cursor: SnapshotCursor;
 	if (source instanceof Uint8Array) {
 		cursor = new BytesCursor(source);
@@ -1173,7 +1268,9 @@ export async function openSnapshotSource(source: SnapshotSource, opts: OpenSnaps
 		const sha256 = normalizeSha256(source.sha256);
 		const local = opts.readFile?.(source.url);
 		if (local) {
-			cursor = new BytesCursor(await local, sha256);
+			const bytes = await local;
+			if (opts.signal?.aborted) throw new Error("aborted");
+			cursor = new BytesCursor(bytes, sha256);
 		} else {
 			const r = await fetch(source.url, {
 				cache: source.cache ?? (sha256 ? "default" : "no-cache"),
@@ -1194,9 +1291,29 @@ export async function openSnapshotSource(source: SnapshotSource, opts: OpenSnaps
 		const sha256 = normalizeSha256(source.sha256);
 		const segs = parseOpfsPath(source.path);
 		const opened = opts.openOpfs ? await opts.openOpfs(segs) : await openOpfsNative(segs);
-		cursor = opened.kind === "sync"
-			? new SyncFileCursor(opened.file, opened.size, sha256)
-			: new StreamCursor(opened.stream.getReader(), sha256);
+		if (opts.signal?.aborted) {
+			if (opened.kind === "sync") {
+				try { opened.file.close(); } catch {}
+			} else {
+				try { await opened.stream.cancel(); } catch {}
+			}
+			throw new Error("aborted");
+		}
+		if (opened.kind === "sync") {
+			try {
+				cursor = new SyncFileCursor(opened.file, opened.size, sha256);
+			} catch (e) {
+				try { opened.file.close(); } catch {}
+				throw e;
+			}
+		} else {
+			try {
+				cursor = new StreamCursor(opened.stream.getReader(), sha256);
+			} catch (e) {
+				try { await opened.stream.cancel(); } catch {}
+				throw e;
+			}
+		}
 	} else {
 		throw new TypeError("snapshot: unsupported SnapshotSource");
 	}
@@ -1231,12 +1348,14 @@ export async function openSnapshotSource(source: SnapshotSource, opts: OpenSnaps
 		async restoreInto(dst: Uint8Array, dstUsedEnd = dst.byteLength, signal?: AbortSignal): Promise<DiskSnapshotState[]> {
 			if (consumed) throw new Error("snapshot: stream has already been consumed");
 			consumed = true;
-			const sig = signal ?? opts.signal;
+			const sig = signal && opts.signal && signal !== opts.signal
+				? AbortSignal.any([opts.signal, signal])
+				: (signal ?? opts.signal);
 			try {
 				if (dst.byteLength !== header.memoryBytes)
 					throw new Error(`snapshot: destination memory size ${dst.byteLength} does not match header ${header.memoryBytes}`);
 				const used = new Uint8Array(header.memoryBytes / CHUNK);
-				const clearEnd = Math.min(Math.max(0, dstUsedEnd), dst.byteLength);
+				const clearEnd = Number.isFinite(dstUsedEnd) ? Math.min(Math.max(0, dstUsedEnd), dst.byteLength) : dst.byteLength;
 				const writtenBelowEnd = clearEnd > 0 ? new Uint8Array(Math.ceil(clearEnd / header.pageSize)) : null;
 
 				if (header.version === 1 || header.version === 2) {
@@ -1278,7 +1397,8 @@ export async function openSnapshotSource(source: SnapshotSource, opts: OpenSnaps
 					const hdrDv = new DataView(hdrBuf.buffer);
 					const pageIdxs = new Uint32Array(LZ4_BLOCK_PAGES);
 					const compBuf = new Uint8Array(LZ4_MAX_BLOCK_BYTES);
-					const fallbackDst = new Uint8Array(LZ4_MAX_BLOCK_BYTES);
+					let fallbackDst: Uint8Array | undefined;
+					const getFallback = () => (fallbackDst ??= new Uint8Array(LZ4_MAX_BLOCK_BYTES));
 					let totalPages = 0;
 
 					for (let b = 0; b < header.blocks; b++) {
@@ -1319,7 +1439,7 @@ export async function openSnapshotSource(source: SnapshotSource, opts: OpenSnaps
 						} else {
 							if (!cursor.tryReadExactInto(compBuf, 0, storedLen, sig))
 								await cursor.readExactInto(compBuf, 0, storedLen, sig);
-							const decoded = lz4DecompressScratch(compBuf, 0, storedLen, uncompLen, fallbackDst);
+							const decoded = lz4DecompressScratch(compBuf, 0, storedLen, uncompLen, getFallback);
 							scatterPages(decoded, pageIdxs, pageCount, dst);
 						}
 
@@ -1351,13 +1471,11 @@ export async function openSnapshotSource(source: SnapshotSource, opts: OpenSnaps
 						disks.push(state);
 						continue;
 					}
-					const rem = cursor.remaining?.();
-					if (rem !== undefined && overlayBytes > rem)
-						throw new Error("snapshot: invalid disk overlay length");
-					const ovBuf = new Uint8Array(overlayBytes);
+					let ovBuf: Uint8Array;
 					try {
-						await cursor.readExactInto(ovBuf, 0, overlayBytes, sig);
+						ovBuf = await readOverlayBytes(cursor, overlayBytes, sig);
 					} catch (e) {
+						if (sig?.aborted || (e as Error)?.message === "aborted") throw e;
 						throw new Error("snapshot: invalid disk overlay length", { cause: e });
 					}
 					disks.push({ ...state, overlay: decodeOverlay(ovBuf) });
@@ -1454,14 +1572,25 @@ function encodeSnapshotV3(
 	overlayBytes: number,
 ): Uint8Array {
 	const known = usedOf(mem);
+	const words = new Int32Array(mem.buffer, mem.byteOffset, mem.byteLength >>> 2);
+	const WORDS_PER_PAGE = PAGE >>> 2;
 	const pages: number[] = [];
 	const totalChunks = mem.byteLength / CHUNK;
 	for (let c = 0; c < totalChunks; c++) {
 		if (known && known[c] === 0) continue;
 		const basePg = c * 16;
-		const baseOff = c * CHUNK;
 		for (let i = 0; i < 16; i++) {
-			if (!isZeroPage(mem, baseOff + i * PAGE)) pages.push(basePg + i);
+			const pg = basePg + i;
+			const start = pg * WORDS_PER_PAGE;
+			const end = start + WORDS_PER_PAGE;
+			let nz = false;
+			for (let w = start; w < end; w += 8) {
+				if (words[w]! | words[w + 1]! | words[w + 2]! | words[w + 3]! | words[w + 4]! | words[w + 5]! | words[w + 6]! | words[w + 7]!) {
+					nz = true;
+					break;
+				}
+			}
+			if (nz) pages.push(pg);
 		}
 	}
 
@@ -1617,7 +1746,8 @@ export function decodeSnapshot(bytes: Uint8Array): KernelSnapshot {
 	} else {
 		const maxPages = header.memoryBytes / PAGE;
 		const pageIdxs = new Uint32Array(LZ4_BLOCK_PAGES);
-		const fallbackDst = new Uint8Array(LZ4_MAX_BLOCK_BYTES);
+		let fallbackDst: Uint8Array | undefined;
+		const getFallback = () => (fallbackDst ??= new Uint8Array(LZ4_MAX_BLOCK_BYTES));
 		let totalPages = 0;
 		for (let b = 0; b < header.blocks; b++) {
 			if (bytes.byteLength - p < 2) throw new Error("snapshot: truncated LZ4 block header");
@@ -1649,7 +1779,7 @@ export function decodeSnapshot(bytes: Uint8Array): KernelSnapshot {
 			if (storedLen === uncompLen) {
 				scatterPages(bytes.subarray(p, p + uncompLen), pageIdxs, pageCount, memory);
 			} else {
-				const decoded = lz4DecompressScratch(bytes, p, storedLen, uncompLen, fallbackDst);
+				const decoded = lz4DecompressScratch(bytes, p, storedLen, uncompLen, getFallback);
 				scatterPages(decoded, pageIdxs, pageCount, memory);
 			}
 			p += storedLen;

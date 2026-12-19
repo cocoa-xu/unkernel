@@ -59,16 +59,12 @@ export interface FileDiskSpec extends SpecCommon {
 	readOnly?: boolean;
 	/** Writes go to an in-memory overlay and are lost at exit (the CLI's --snapshot). */
 	snapshot?: boolean;
-	/** As the distro image (CreateKernelOptions.distro): its SHA-256 (hex), the stamp a snapshot records (distro.ts); other disks ignore it. */
+	/** SHA-256 hex digest (64 hex digits) for read-only or distro disks: recorded as the snapshot stamp instead of file size/mtime. */
 	sha256?: string;
-	/** Expected image size in bytes (positive safe integer multiple of 512); required with `lazyOpen: true`. */
-	size?: number;
-	/** Expected disk/distro identity string for `lazyOpen: true` (required when attached as `distro` with `lazyOpen: true`). */
+	/** Expected canonical distro identity string for `lazyOpen: true` when attached as `distro`. */
 	identity?: string;
-	/** Skip the opening 256 KiB Range probe when `size` (and `identity` for `distro`) is provided; performs 0 HTTP requests until first read(). */
+	/** When attached as `distro` with `identity`, skip reading the first 64 KiB on open. */
 	lazyOpen?: boolean;
-	/** Optional HTTP fetch cache mode override (e.g. `"force-cache"` or `"default"` for sha256-pinned immutable URLs). */
-	cache?: RequestCache;
 }
 
 /** An image served over HTTP with Range support, read lazily, under a copy-on-write overlay. */
@@ -87,7 +83,7 @@ export interface HttpDiskSpec extends SpecCommon {
 	ignoreValidator?: boolean;
 	/** Take turns on the browser's HTTP cache (HttpBaseOptions.cacheTurns); default: on in browsers (js/web), off elsewhere. */
 	cacheTurns?: boolean;
-	/** As the distro image (CreateKernelOptions.distro): its SHA-256 (hex), the stamp a snapshot records (distro.ts); other disks ignore it. */
+	/** SHA-256 hex digest (64 hex digits): for read-only or distro disks, recorded as the snapshot stamp instead of URL/size/ETag; for persistent `lazyOpen` disks, pins the overlay's base identity. */
 	sha256?: string;
 	/** Expected image size in bytes (positive safe integer multiple of 512); required with `lazyOpen: true`. */
 	size?: number;
@@ -204,7 +200,8 @@ export interface DeviceRegistry {
 export const coreDevices: DeviceRegistry = {
 	disks: {
 		async http(spec: HttpDiskSpec, ctx: DeviceContext) {
-			const opts = { chunkSize: spec.chunkSize, prefetch: spec.prefetch, ignoreValidator: spec.ignoreValidator, cacheTurns: spec.cacheTurns, size: spec.size, identity: spec.identity, lazyOpen: spec.lazyOpen, cache: spec.cache, log: ctx.log };
+			const identity = ctx.index === -1 || (!spec.sha256 && spec.identity?.startsWith("distro ")) ? undefined : spec.identity;
+			const opts = { chunkSize: spec.chunkSize, prefetch: spec.prefetch, ignoreValidator: spec.ignoreValidator, cacheTurns: spec.cacheTurns, size: spec.size, identity, sha256: spec.readOnly ? undefined : spec.sha256, lazyOpen: spec.lazyOpen, cache: spec.cache, log: ctx.log };
 			if (spec.readOnly) return new BaseDisk(await HttpBase.open(spec.url, { ...opts, strict: true }), { sha256: spec.sha256 });
 			return new CowDisk(await HttpBase.open(spec.url, opts), { log: ctx.log });
 		},

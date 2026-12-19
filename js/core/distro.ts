@@ -44,7 +44,7 @@
 // without a header is read lazily, as before. The header is part of the
 // first 64 KiB, so it is part of the identity.
 
-import { F_RO, readDistroHeader, type BlockDevice, type DirectReadSpec, type DiskSnapshotState, type HttpBaseStats, type MaybePromise } from "./block.ts";
+import { F_RO, normalizeSha256, readDistroHeader, type BlockDevice, type DirectReadSpec, type DiskSnapshotState, type HttpBaseStats, type MaybePromise } from "./block.ts";
 import { DEVICE_SPEC_VERSION, buildDisks, closeDisk, isDiskSpec, type DeviceContext, type DeviceRegistry, type DiskSpec, type SkippedDisk } from "./devices.ts";
 import { BootError } from "./load.ts";
 
@@ -166,26 +166,21 @@ export class DistroDisk implements BlockDevice {
 	static async open(inner: BlockDevice, { name, log, sha256, identity, lazyOpen = false }: { name?: string; log?: (msg: string) => void; sha256?: string; identity?: string; lazyOpen?: boolean } = {}): Promise<DistroDisk> {
 		if (inner instanceof DistroDisk) return inner;
 		name ??= stampOf(inner)?.name ?? "the distro image";
-		if (sha256 !== undefined && !/^[0-9a-f]{64}$/.test(sha256)) throw new Error(`${name}: sha256 must be 64 lowercase hex digits`);
+		const normSha = normalizeSha256(sha256, name);
 		if (lazyOpen) {
 			if (!identity || typeof identity !== "string") throw new Error(`${name}: lazyOpen requires identity`);
 			if (!Number.isSafeInteger(inner.size) || inner.size <= 0 || inner.size % 512 !== 0)
 				throw new Error(`${name}: lazyOpen requires disk size to be a positive safe integer multiple of 512 (got ${inner.size})`);
-			let fs: DistroInfo["fs"] = "erofs", uuid = "", lbl = "kwroot";
-			const m = /^distro (erofs|ext4) size=(\d+) uuid=([0-9a-fA-F]*) label=([^\s]*) head=([0-9a-fA-F]+)$/.exec(identity);
-			if (m) {
-				const idSize = Number(m[2]);
-				if (idSize !== inner.size)
-					throw new Error(`${name}: identity size ${idSize} does not match disk size ${inner.size}`);
-				fs = m[1] as DistroInfo["fs"];
-				uuid = m[3]!;
-				lbl = m[4]!;
-			} else {
-				const sm = /\bsize=(\d+)\b/.exec(identity);
-				if (sm && Number(sm[1]) !== inner.size)
-					throw new Error(`${name}: identity size ${sm[1]} does not match disk size ${inner.size}`);
-			}
-			return new DistroDisk(inner, { name, fs, label: lbl, uuid, size: inner.size, identity, ...(sha256 ? { sha256 } : {}) });
+			const m = /^distro (erofs|ext4) size=(\d+) uuid=([0-9a-f]{32}) label=([^\s]*) head=([0-9a-f]{14})$/.exec(identity);
+			if (!m)
+				throw new Error(`${name}: invalid distro identity for lazyOpen`);
+			const idSize = Number(m[2]);
+			if (!Number.isSafeInteger(idSize) || idSize !== inner.size)
+				throw new Error(`${name}: identity size ${m[2]} does not match disk size ${inner.size}`);
+			const fs = m[1] as DistroInfo["fs"];
+			const uuid = m[3]!;
+			const lbl = m[4]!;
+			return new DistroDisk(inner, { name, fs, label: lbl, uuid, size: inner.size, identity, ...(normSha ? { sha256: normSha } : {}) });
 		}
 		const head = new Uint8Array(Math.min(HEAD, inner.size));
 		const r = inner.read(0, [head]);
@@ -197,7 +192,7 @@ export class DistroDisk implements BlockDevice {
 		const computedIdentity = `distro ${fs.fs} size=${inner.size} uuid=${fs.uuid} label=${fs.label} head=${hash53(head)}`;
 		const h = readDistroHeader(head, inner.size);
 		const hint = h ? { distro: h.distro, image: h.image, prefetch: h.prefetch } : {};
-		return new DistroDisk(inner, { name, ...fs, size: inner.size, identity: computedIdentity, ...(sha256 ? { sha256 } : {}), ...hint });
+		return new DistroDisk(inner, { name, ...fs, size: inner.size, identity: computedIdentity, ...(normSha ? { sha256: normSha } : {}), ...hint });
 	}
 
 	/** What an image over HTTP fetched (requests, bytes, the prefetch: HttpBaseStats); undefined for a file. */
@@ -274,7 +269,9 @@ export async function openDistro(src: DistroSource, registry: DeviceRegistry | u
 				throw new BootError("support", `disk kind "${spec.kind}": spec version ${spec.v}, this SDK reads ${DEVICE_SPEC_VERSION}`);
 			const make = registry?.disks[spec.kind] as ((s: DiskSpec, c: DeviceContext) => Promise<BlockDevice> | BlockDevice) | undefined;
 			if (!make) throw new BootError("support", `disk kind "${spec.kind}" is not available on this platform`);
-			dev = await make(spec, { ...ctx, index: -1 });
+			// Never pass a distro content identity as the underlying HTTP base's validator identity.
+			const innerSpec = "identity" in spec ? { ...spec, identity: undefined } : spec;
+			dev = await make(innerSpec as DiskSpec, { ...ctx, index: -1 });
 		} else dev = item as BlockDevice;
 	} catch (e) {
 		throw e instanceof BootError ? new BootError(e.stage, `distro: ${e.message}`, { cause: e }) : new BootError("boot", `distro: ${(e as Error)?.message ?? e}`, { cause: e });

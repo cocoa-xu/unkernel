@@ -29,7 +29,7 @@ import { UsbRemote, usbPorts, usbTransfer, type UsbOption } from "./usb.ts";
 import { attachOn, connectOn, execOn, spawnOn, ttySessions, type AttachOptions, type ConnectOptions, type ExecOptions, type ExecResult, type GuestSocket, type PipeOptions, type Pty, type PtyOptions, type Subprocess, type TtySessionSnapshot } from "./tty.ts";
 import { fetchOver } from "./http.ts";
 import { CommandTable, type HostCommand, type parseCommands } from "./commands.ts";
-import { MountTable, type FsSource, type Mount, type MountOptions, type parseMounts } from "./mounts.ts";
+import { MountTable, snapshotMountMismatch, type FsSource, type Mount, type MountOptions, type MountsSnapshot, type parseMounts } from "./mounts.ts";
 import type { GlHost } from "./gl.ts";
 import type { VkHost } from "./vk.ts";
 import type { VaHost } from "./va.ts";
@@ -45,7 +45,7 @@ import { ConsoleRing, ConsoleRingReader, newConsoleRing } from "./console-ring.t
 import { createSoundRing } from "./sound-ring.ts";
 import { createSoundInRing } from "./sound-in-ring.ts";
 import { ConsoleOutput, errorText } from "./output.ts";
-import { SHARED_SNAPSHOT_BYTES, SnapshotCommitError, isKernelSnapshot, isSnapshotSource, newSnapshotMemory, parseSnapshotHeader, receivedSnapshot, restoreSnapshotMemory, sentSnapshot, snapshotTransfer, type KernelSnapshot, type RestoreSource, type SnapshotOptions, type SnapshotSource } from "./snapshot.ts";
+import { SHARED_SNAPSHOT_BYTES, SnapshotCommitError, isKernelSnapshot, isSnapshotSource, newSnapshotMemory, receivedSnapshot, restoreSnapshotMemory, sentSnapshot, snapshotTransfer, type KernelSnapshot, type RestoreSource, type SnapshotOptions, type SnapshotSource } from "./snapshot.ts";
 import type { FromWorker, ToWorker, WorkerBootSpec, WorkerEndpoint, WorkerExit, WorkerSource } from "./worker-protocol.ts";
 
 /** How long stop() waits for the worker to confirm (it first lets saves in flight commit, up to 10 s) before it ends the worker anyway. */
@@ -213,6 +213,8 @@ export interface WorkerKernelOptions {
 	soundRing?: SharedArrayBuffer;
 	/** virtio-gpu 3D: the renderer side here (gl-gpu.ts), serving the worker's "gpu" requests. */
 	gpu?: GpuRenderer;
+	/** Host file systems to restore (after snapshot integrity verification) or mount at boot. */
+	mounts?: ReturnType<typeof parseMounts>;
 }
 
 /**
@@ -282,6 +284,7 @@ export class WorkerKernel implements KernelHandle {
 	#vsockSentPorts = new Uint32Array(2 * VSOCK_SENT_RING);
 	/** createKernel's mounts that a restore did not serve again (restoreMounts()). */
 	#mountsLeft: ReturnType<typeof parseMounts> | undefined;
+	#bootMounts: ReturnType<typeof parseMounts>;
 	#mounts: MountTable;
 	#commands: CommandTable;
 	#gl: GlHost | undefined;
@@ -382,6 +385,7 @@ export class WorkerKernel implements KernelHandle {
 				log: opts.log,
 			});
 		}
+		this.#bootMounts = opts.mounts ?? [];
 		this.#mounts = new MountTable(this.#vsock, opts.log);
 		this.#commands = new CommandTable(this.#vsock, opts.log);
 		if (opts.gpu) {
@@ -637,6 +641,9 @@ export class WorkerKernel implements KernelHandle {
 			this.#profiles.get(m.id)?.(m.report);
 			this.#profiles.delete(m.id);
 			break;
+		case "restore-mounts":
+			void this.#handleRestoreMounts(m.mounts);
+			break;
 		case "exit":
 			this.#setStats(m.stats);
 			this.#disks = m.disks;
@@ -687,9 +694,34 @@ export class WorkerKernel implements KernelHandle {
 		return this.#tailscale;
 	}
 
+	/**
+	 * Handle worker's post-SHA-256 mount restoration request: validate mounts
+	 * against `this.#bootMounts` and restore them on this thread before `kw_resume()`.
+	 */
+	async #handleRestoreMounts(savedMounts: MountsSnapshot): Promise<void> {
+		if (this.#result) return;
+		const why = snapshotMountMismatch(savedMounts, this.#bootMounts);
+		if (why) {
+			if (!this.#result) this.#endpoint.post({ t: "restore-mounts-result", ok: false, error: `snapshot: ${why}` });
+			return;
+		}
+		try {
+			const keep = await this.restoreMounts(
+				{ devices: { vsock: { guestCid: 0, rxMax: 0, mounts: savedMounts } } },
+				this.#bootMounts,
+			);
+			if (!this.#result) this.#endpoint.post({ t: "restore-mounts-result", ok: true, keep });
+		} catch (e) {
+			if (!this.#result) this.#endpoint.post({ t: "restore-mounts-result", ok: false, error: `snapshot: host file systems: ${(e as Error)?.message ?? e}` });
+		}
+	}
+
 	/** @internal Loading the kernel failed before the boot message was sent: end the worker. */
-	abandon(reason: string): void {
+	abandon(reason: string, abortWorker = false): void {
 		this.started.catch(() => {});
+		if (abortWorker && !this.#result) {
+			try { this.#endpoint.post({ t: "abort" }); } catch {}
+		}
 		this.#finish({ code: 1, reason, kind: "fatal" });
 	}
 
@@ -1282,8 +1314,8 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 	if (opts.shared === true && !canShare)
 		throw new BootError("support", "createKernel({ worker: true, shared: true }): SharedArrayBuffer cannot be used here (a browser page must be cross-origin isolated: COOP same-origin and COEP require-corp)");
 	const shared = canShare ? newSharedControl() : undefined;
-	// More than one CPU: their console output comes here through a shared ring (unused if the kernel gets one CPU).
-	const consoleRing = shared && (opts.cpus ?? 1) > 1 ? newConsoleRing() : undefined;
+	// More than one CPU (or a streaming snapshot whose header may reveal >1 CPU): their console output comes here through a shared ring (unused if the kernel gets one CPU).
+	const consoleRing = shared && ((opts.cpus ?? 1) > 1 || unknownCpusStream) ? newConsoleRing() : undefined;
 	const soundObj = typeof opts.sound === "object" ? opts.sound : undefined;
 	const soundRing = shared && soundObj && (soundObj.onChunk || soundObj.onRing) ? createSoundRing() : undefined;
 	if (soundObj?.onRing && !soundObj.onChunk && !soundRing) log("[sound] onRing needs shared memory, and the sink has no onChunk: no PCM is delivered");
@@ -1298,33 +1330,11 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 	const vm = new WorkerKernel(endpoint, {
 		onOutput: opts.onOutput, onProgress: progress, log, onDiskError: opts.onDiskError,
 		display: opts.display ?? (opts.gpu ? true : undefined), onDisplay: opts.onDisplay, onInput: opts.onInput, sound: opts.sound, soundRing, soundIn: opts.soundIn, soundInRing, camera: opts.camera, cameraFrames, cameraStore, cameraChunks, vsock: opts.vsock ?? true, shm: opts.shm, serial: opts.serial, bluetooth: opts.bluetooth, usb: opts.usb, shared,
-		console: consoleRing, gpu,
+		console: consoleRing, gpu, mounts,
 	});
-	// A snapshot's host file systems are served here again before the worker resumes the kernel.
-	let vsockKeep: string[] | undefined;
-	let restoreMeta: Pick<KernelSnapshot, "devices"> | undefined;
-	if (opts.restore) {
-		if (isKernelSnapshot(opts.restore)) {
-			restoreMeta = opts.restore;
-		} else if (opts.restore instanceof Uint8Array || opts.restore instanceof ArrayBuffer) {
-			try {
-				restoreMeta = parseSnapshotHeader(opts.restore instanceof Uint8Array ? opts.restore : new Uint8Array(opts.restore));
-			} catch (e) {
-				vm.abandon((e as Error)?.message ?? String(e));
-				throw new BootError("boot", `snapshot: ${(e as Error)?.message ?? e}`, { cause: e });
-			}
-		}
-	}
-	if (restoreMeta?.devices?.vsock?.mounts?.mounts.length) {
-		try {
-			vsockKeep = await vm.restoreMounts(restoreMeta, mounts);
-		} catch (e) {
-			vm.abandon((e as Error)?.message ?? String(e));
-			throw new BootError("boot", `snapshot: host file systems: ${(e as Error)?.message ?? e}`, { cause: e });
-		}
-	}
 	let spec: WorkerBootSpec, transfer: ArrayBuffer[];
 	let tailscale: TailscaleClient | undefined;
+	let sentPrepare = false;
 	const inputAbort = opts.initrd == null ? undefined : new AbortController();
 	const inputSignal = inputAbort && signal ? AbortSignal.any([inputAbort.signal, signal]) : inputAbort?.signal ?? signal;
 	try {
@@ -1338,8 +1348,8 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 		const [earlyRestore, earlyRestoreTransfer] = earlyIsSource
 			? toWorkerRestore(opts.restore, !!opts.transferRestore, platform)
 			: [undefined, [] as ArrayBuffer[]];
-		const sentPrepare = disks.length > 0 || distro !== undefined || earlyRestore !== undefined;
-		if (sentPrepare && !signal?.aborted) {
+		sentPrepare = (disks.length > 0 || distro !== undefined || earlyRestore !== undefined) && !signal?.aborted;
+		if (sentPrepare) {
 			endpoint.post(
 				{ t: "prepare", ...(disks.length ? { disks } : {}), ...(distro !== undefined ? { distro } : {}), ...(earlyRestore !== undefined ? { restore: earlyRestore as SnapshotSource } : {}) },
 				[...diskTransfer, ...earlyRestoreTransfer],
@@ -1402,14 +1412,13 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 			shared,
 			console: consoleRing,
 			restore,
-			vsockKeep,
 			profile: opts.profile === true ? {} : opts.profile || undefined,
 		};
 		transfer = [...kernelTransfer, ...initrdTransfer, ...(sentPrepare ? [] : diskTransfer), ...restoreTransfer];
 	} catch (e) {
 		inputAbort?.abort(e);
 		void tailscale?.close();
-		vm.abandon((e as Error)?.message ?? String(e));
+		vm.abandon((e as Error)?.message ?? String(e), sentPrepare);
 		throw e;
 	}
 	// `signal` aborts the boot until createKernel() resolves, and has no effect after.
@@ -1425,7 +1434,7 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 		const retry = compileHere && (typeof src === "string" || src instanceof URL || src instanceof ArrayBuffer || ArrayBuffer.isView(src));
 		if (!retry) {
 			void tailscale?.close();
-			vm.abandon((e as Error)?.message ?? String(e));
+			vm.abandon((e as Error)?.message ?? String(e), sentPrepare);
 			throw new BootError("support", `cannot send the kernel to the worker: ${(e as Error)?.message ?? e}`, { cause: e });
 		}
 		log(`[host] the compiled kernel could not be posted to the worker (${(e as Error)?.message ?? e}); the worker loads it itself`);
@@ -1434,7 +1443,7 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 			endpoint.post({ t: "boot", spec: { ...spec, kernel, compileMs: undefined } }, [...transfer, ...kernelTransfer]);
 		} catch (e2) {
 			void tailscale?.close();
-			vm.abandon((e2 as Error)?.message ?? String(e2));
+			vm.abandon((e2 as Error)?.message ?? String(e2), sentPrepare);
 			throw e2;
 		}
 	}

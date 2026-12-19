@@ -4,7 +4,7 @@
 // requests) under a copy-on-write overlay that is saved in IndexedDB, and
 // the persistent data disk (an ext4 file system kept in IndexedDB, or in
 // OPFS extent files: core/opfs-disk.ts, web/opfs.ts).
-import { BaseDisk, CowDisk, HttpBase, SparseBase, ZeroBase, type OverlayStore, type StoreIndex } from "../core/block.ts";
+import { BaseDisk, CowDisk, HttpBase, SparseBase, ZeroBase, normalizeSha256, type OverlayStore, type StoreIndex } from "../core/block.ts";
 import { DistroDisk } from "../core/distro.ts";
 import { decodeKwsparse, gunzipIfNeeded, isZeroBlock, type KwsparseImage } from "../core/kwsparse.ts";
 import { OPFS_EXTENT, OpfsDisk, type OpfsDiskDir } from "../core/opfs-disk.ts";
@@ -335,12 +335,16 @@ export interface HttpDiskOptions {
 	/** Save the overlay in IndexedDB on each flush (default true, if IndexedDB exists). */
 	persist?: boolean;
 	chunkSize?: number;
+	/** Check ranges against image size only, not ETag/Last-Modified (HttpBaseOptions.ignoreValidator). */
+	ignoreValidator?: boolean;
 	/** Take turns on the HTTP cache (HttpBaseOptions.cacheTurns), default true. */
 	cacheTurns?: boolean;
-	/** Skip the opening 256 KiB Range probe when `size` is known (HttpBaseOptions.lazyOpen). */
+	/** Skip the opening 256 KiB Range probe when `size` is known (HttpBaseOptions.lazyOpen); requires `sha256` or `ignoreValidator: true` when `persist` is enabled. */
 	lazyOpen?: boolean;
 	/** Expected image size in bytes (positive safe integer multiple of 512); required with `lazyOpen: true`. */
 	size?: number;
+	/** Optional expected SHA-256 hex digest (64 hex digits) to content-pin a persistent `lazyOpen: true` base identity. */
+	sha256?: string;
 	/** Optional base identity override for `lazyOpen: true`. */
 	identity?: string;
 	/** Optional HTTP fetch cache mode override (e.g. `"force-cache"` or `"default"`). */
@@ -356,8 +360,12 @@ export interface HttpDiskOptions {
  * A saved overlay that belongs to another version of the image (size, ETag)
  * is dropped, loudly (it would corrupt the file system).
  */
-export async function openHttpDisk(url: string, { name = url, persist = true, chunkSize, cacheTurns = true, lazyOpen, size, identity, cache, log, onError }: HttpDiskOptions = {}): Promise<CowDisk> {
-	const base = await HttpBase.open(url, { chunkSize, cacheTurns, lazyOpen, size, identity, cache });
+export async function openHttpDisk(url: string, { name = url, persist = true, chunkSize, ignoreValidator, cacheTurns = true, lazyOpen, size, sha256, identity, cache, log, onError }: HttpDiskOptions = {}): Promise<CowDisk> {
+	const normSha = normalizeSha256(sha256, url);
+	if (persist && lazyOpen && !normSha && !ignoreValidator) {
+		throw new Error(`${url}: lazyOpen on a persistent HTTP disk requires sha256 or ignoreValidator: true`);
+	}
+	const base = await HttpBase.open(url, { chunkSize, ignoreValidator, cacheTurns, lazyOpen, size, sha256: normSha, identity, cache, log });
 	const store = persist && typeof indexedDB !== "undefined" ? new IdbStore(name, { log }) : null;
 	return new CowDisk(base, { store, log, onError }).open({ onMismatch: "clear" });
 }
@@ -389,7 +397,7 @@ export async function resetHttpDisk(name: string): Promise<void> {
  */
 export async function openDistroDisk(url: string, { chunkSize, prefetch, ignoreValidator, cacheTurns = true, log, sha256, size, identity, lazyOpen, cache }: { chunkSize?: number; prefetch?: number | false; ignoreValidator?: boolean; cacheTurns?: boolean; log?: (msg: string) => void; sha256?: string; size?: number; identity?: string; lazyOpen?: boolean; cache?: RequestCache } = {}): Promise<DistroDisk> {
 	const abs = typeof location === "object" && location?.href ? new URL(url, location.href).href : url;
-	return DistroDisk.open(new BaseDisk(await HttpBase.open(abs, { chunkSize, prefetch, ignoreValidator, cacheTurns, log, strict: true, size, identity, lazyOpen, cache })), { name: abs, log, sha256, identity, lazyOpen });
+	return DistroDisk.open(new BaseDisk(await HttpBase.open(abs, { chunkSize, prefetch, ignoreValidator, cacheTurns, log, strict: true, size, lazyOpen, cache })), { name: abs, log, sha256, identity, lazyOpen });
 }
 
 

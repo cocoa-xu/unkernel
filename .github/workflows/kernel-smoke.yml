@@ -8,6 +8,9 @@ name: Kernel Smoke
 
 on:
   workflow_dispatch:
+  push:
+    branches: ["feat/upstream-kernel-jit-stack"]
+    paths: [".github/workflows/kernel-smoke.yml"]
 
 permissions:
   contents: read

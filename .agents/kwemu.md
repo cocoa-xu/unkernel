@@ -226,8 +226,9 @@ is a `loop` over a `br_table` with two entries per member: its checked
 entry, which falls through into the member, and the member itself (only
 for the member `run` entered). A member that leaves towards a member
 (terminator, side exit, or an indirect branch whose target matches a
-member's pc) sets the index and branches to the loop; other exits return
-to `run`, or enter the next module themselves (Chaining). Members are
+member's pc) sets the index and branches to the loop. Other exits return
+to `run` or chain to the next module by tail call or through `enter`
+(Chaining). Members are
 emitted in reverse post-order of their static edges, so a branch to a
 later member is a structured `br` straight to its checked entry and only
 backward and indirect ones go through the `br_table`. An indirect branch
@@ -324,10 +325,11 @@ region left from.
   page, `unmarkPage`, a dropped mark, every cache reset, `forgetHost`;
   `freeSlot` and `dropMember` drop their blocks' entries). Chained
   entries do not set the clock bit: only entries through `run` count as
-  references. Tail calls keep the wasm stack
-  flat, so the host stack does not grow with the guest's call depth;
-  where tail calls do not pay (JavaScriptCore on a phone or in Bun:
-  `jitTail()`) there is no chaining. Growth
+  references. Tail calls and the v1 loop in `enter` keep the wasm stack
+  flat, so the host stack does not grow with the guest's call depth.
+  Desktop WebKit uses the v1 loop because cross-instance tail calls can
+  reload the tab on iPadOS (#211); mobile WebKit and Bun leave chaining
+  off. Growth
   along exits goes on: `State.cur_slot` names the module that runs (set by
   `enter` and by every chained entry), `chainOut` counts an exit from an
   open region to another module's block in that block's `hits` (emitted

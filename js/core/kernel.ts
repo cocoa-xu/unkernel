@@ -120,6 +120,10 @@ export interface NetDevice {
 	send(frame: Uint8Array): void;
 	/** Release host resources (connections, sockets). */
 	close?(): void;
+	/** What a snapshot keeps of the host side (NetStack: its backend's, e.g. Wisp's fake addresses), as JSON data. */
+	saveState?(): Record<string, unknown> | undefined;
+	/** A restore gives it back, before the guest runs. */
+	restoreState?(state: Record<string, unknown>): void;
 }
 
 /** Detail of the "memory" boot stage. */
@@ -1065,7 +1069,8 @@ export class Kernel {
 	 * stay busy across retries (SNAPSHOT_BUSY_RETRIES), if a disk cannot be
 	 * part of a snapshot (one without
 	 * snapshotSeal, or a written in-memory overlay without `forkDisks`). The
-	 * other devices keep their host side's state (DeviceSnapshots); vsock
+	 * other devices keep their host side's state (DeviceSnapshots, including
+	 * the network MAC and NetBackend.saveState() names); vsock
 	 * connections and the network's TCP connections do not survive a restore
 	 * (the guest's get reset), except the 9p sessions of host file systems,
 	 * which the vsock device saves (VsockDevice.onSave; a request in flight
@@ -1125,7 +1130,10 @@ export class Kernel {
 		if (this.camera.enabled) d.camera = this.camera.probed ? this.camera.saveState() : null;
 		if (this.vsock.enabled) d.vsock = this.vsock.probed ? this.vsock.saveState() : null;
 		if (this.shm.enabled) d.shm = this.shm.probed ? this.shm.saveState() : null;
-		if (this.opts.net) d.network = this.netMac ? { mac: [...this.netMac] } : null;
+		if (this.opts.net) {
+			const backend = this.netMac ? this.opts.net.saveState?.() : undefined;
+			d.network = this.netMac ? { mac: [...this.netMac], ...(backend ? { backend } : {}) } : null;
+		}
 		if (this.gpu) d.gpu = this.virtio.probed ? { transport: this.virtio.saveState() } : null;
 		if (this.serial.enabled) d.serial = this.serial.probed ? this.serial.saveState() : null;
 		if (this.bluetooth.enabled) d.bluetooth = this.bluetooth.probed ? this.bluetooth.saveState() : null;
@@ -1155,6 +1163,7 @@ export class Kernel {
 		if (d.usb) this.usb.restoreState(d.usb);
 		if (d.network && this.opts.net) {
 			this.netMac = Uint8Array.from(d.network.mac);
+			if (d.network.backend) this.opts.net.restoreState?.(d.network.backend);
 			this.opts.net.attach?.(this);
 		}
 	}

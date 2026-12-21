@@ -20,7 +20,11 @@
 // copies a frame that was asked for. The kernel's own memory stays unshared
 // (the module imports an unshared memory, kwemu's JIT modules import it the
 // same way, and the host's read-modify-write of wasm_host_irqs would race
-// the kernel's clearing of bits).
+// the kernel's clearing of bits). An SMP kernel's memory is shared and its
+// CPUs set bits there atomically, so with more than one CPU the owner does
+// too. After a write while the kernel runs it sets the kick bit in CPU 0's
+// word (#ring()), which ends CPU 0's user code at its next block end and
+// brings that clock read forward.
 //
 // Control block (Int32, one SharedArrayBuffer made by the owner, sent in the
 // boot spec):
@@ -133,6 +137,9 @@ export function newSharedControl(): SharedArrayBuffer {
 	return new SharedArrayBuffer(CTL_SIZE);
 }
 
+/** KW_IPI_KICK (kernel asm/irq.h) has no handler. Set here without a notify, it ends CPU 0's user code and is otherwise harmless. */
+const IPI_KICK = 1 << 27;
+
 /** The owner's side: writes input into the rings, asks for frames, reads them. */
 export class SharedOwner {
 	#ctl: Int32Array;
@@ -150,6 +157,8 @@ export class SharedOwner {
 	#vsPending: Uint8Array[] = [];
 	#retry: ReturnType<typeof setTimeout> | undefined;
 	#closed = false;
+	/** CPU 0's word of pending interrupts in the kernel's memory, where the worker shared it ("irq-share"). */
+	#irq: Int32Array | undefined;
 	readonly frames = new SharedFrames();
 
 	constructor(buffer: SharedArrayBuffer, post: (msg: ToWorker, transfer?: ArrayBuffer[]) => void) {
@@ -244,6 +253,7 @@ export class SharedOwner {
 	/** The kernel exited: drop what waits; shm reads on their way fail with `error()`. */
 	close(error?: () => Error): void {
 		this.#closed = true;
+		this.#irq = undefined; // drop reference to the kernel's memory
 		clearTimeout(this.#retry);
 		this.#conPending = [];
 		this.#evPending = [];
@@ -325,10 +335,22 @@ export class SharedOwner {
 			}, RETRY_MS);
 	}
 
-	/** Tell the worker: BELL, then a "kick" message if the kernel waits idle (its event loop is free then). */
+	/** Register CPU 0's pending IRQ word on SMP with more than one CPU so #ring() can end user code. */
+	kickThrough(memory: SharedArrayBuffer, irqWord: number): void {
+		if (this.#closed) return;
+		this.#irq = new Int32Array(memory, irqWord, 1);
+	}
+
+	/**
+	 * Tell the worker via BELL, then send a "kick" message if the kernel waits idle.
+	 * If it runs on an SMP kernel with more than one CPU, set the kick bit in CPU 0's
+	 * pending IRQ word so user code yields at the next block end and drains the rings.
+	 */
 	#ring(): void {
 		Atomics.add(this.#ctl, BELL, 1);
-		if (Atomics.compareExchange(this.#ctl, IDLE, 1, 2) === 1) this.#post({ t: "kick" });
+		const idle = Atomics.compareExchange(this.#ctl, IDLE, 1, 2);
+		if (idle === 1) this.#post({ t: "kick" });
+		else if (idle === 0 && this.#irq && !(Atomics.load(this.#irq, 0) & IPI_KICK)) Atomics.or(this.#irq, 0, IPI_KICK);
 	}
 }
 

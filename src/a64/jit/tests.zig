@@ -15,6 +15,7 @@ const kwemu = @import("../../emu/kwemu.zig");
 const jc = @import("../../emu/jitcore.zig");
 const mach = @import("../machine.zig");
 const tier = @import("../tier.zig");
+const jit = @import("emit.zig");
 const Machine = mach.Machine;
 const Cpu = kwemu.Cpu;
 
@@ -1257,4 +1258,118 @@ test "a64 jit: scalar FP chains from loads through arithmetic and FMA to stores 
         };
     }
     if (jc.enabled) try t.expect(jitStats(&ms[0]).compiles >= 1);
+}
+
+fn decodeSleb32(bytes: *const [5]u8) i32 {
+    var v: u32 = 0;
+    for (0..5) |i| {
+        v |= @as(u32, bytes[i] & 0x7f) << @intCast(7 * i);
+    }
+    return @bitCast(v);
+}
+
+fn findDecodedBlock(cpu: *Cpu, pc: u64) ?u32 {
+    const set = kwemu.blockSet(pc);
+    for (cpu.priv.blocks[set..][0..kwemu.block_ways], set..) |*blk, i| {
+        if (blk.pc == pc) return @intCast(i);
+    }
+    return null;
+}
+
+test "a64 jit: branch hints shift slot_patches, grow_patch, and op_patch offsets" {
+    if (!jc.enabled) return;
+    // Emit a 2-block region that performs memory loads so hintSection() inserts
+    // metadata.code.branch_hint and moves the code section forward by moved > 0.
+    // Every patched constant offset (slot_patches, grow_patch, op_patch) must
+    // point at the shifted i32.const immediate inside the code section.
+    const ldr_x0: u32 = 0xf940_00c0; // ldr x0, [x6]
+    const add_x0: u32 = 0x9100_0400; // add x0, x0, #1
+    const str_x0: u32 = 0xf900_00c0; // str x0, [x6]
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.mapData(0x40000, 1);
+        m.code(0x10000, &.{ ldr_x0, add_x0, b(0x10008, 0x20000) });
+        m.code(0x20000, &.{ str_x0, b(0x20004, 0x30000) });
+        m.code(0x30000, &.{ ldr_x0, add_x0, svc });
+        m.regs.x[6] = 0x40000;
+        m.regs.pc = 0x10000;
+        const st = &m.cpu.priv.jit;
+        const prev_v2 = st.caps & jc.cap_v2;
+        const prev_grow = st.grow_threshold;
+        st.grow_threshold = 77;
+        // Decode blocks at 0x10000 and 0x20000 without compiling yet.
+        st.threshold = std.math.maxInt(u32) / 4;
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+        const idx0 = findDecodedBlock(m.cpu, 0x10000) orelse return error.TestUnexpectedResult;
+        const idx1 = findDecodedBlock(m.cpu, 0x20000) orelse return error.TestUnexpectedResult;
+        const b0 = &m.cpu.priv.blocks[idx0];
+        var rg: jc.Region = .{ .cpu = m.cpu };
+        rg.idx[0] = idx0;
+        rg.idx[1] = idx1;
+        rg.n = 2;
+        // Force format v1 so emitModule runs hintSection() even in v2 test suites.
+        st.caps &= ~jc.cap_v2;
+        defer {
+            st.caps |= prev_v2;
+            st.grow_threshold = prev_grow;
+        }
+        var limit: usize = b0.n;
+        const len = try jit.C.emitModule(m.cpu, b0, &rg, &limit);
+        const em: *const jit.C.Emit = @ptrCast(&m.cpu.priv.emit);
+        try t.expect(em.hint_len > 0);
+        try t.expect(em.n_slot_patches >= 1);
+        for (0..em.n_slot_patches) |pi| {
+            const at: usize = em.slot_patches[pi];
+            try t.expect(at > em.hint_len and at + 5 <= len);
+            try t.expectEqual(jc.W.i32_const, st.buf[at - 1]);
+            try t.expectEqual(@as(i32, 0), decodeSleb32(st.buf[at..][0..5]));
+        }
+        for (0..rg.n) |mi| {
+            const at = rg.op_patch[mi];
+            try t.expect(at > em.hint_len and at + 5 < len);
+            try t.expectEqual(jc.W.i32_const, st.buf[at - 1]);
+            try t.expectEqual(jc.W.i32_ne, st.buf[at + 5]);
+        }
+        if (st.chain) {
+            try t.expectEqual(@as(u8, 2), em.n_slot_patches);
+            try t.expect(em.grow_patch > em.hint_len and em.grow_patch + 5 < len);
+            try t.expectEqual(jc.W.i32_const, st.buf[em.grow_patch - 1]);
+            try t.expectEqual(jc.W.i32_ge_u, st.buf[em.grow_patch + 5]);
+            const code_len = len - em.hint_len;
+            const expected_gl: u32 = (st.grow_threshold *| @as(u32, @intCast(@max(1, code_len >> 10)))) <<| jc.chain_grow_shift;
+            try t.expectEqual(@as(i32, @bitCast(expected_gl)), decodeSleb32(st.buf[em.grow_patch..][0..5]));
+        }
+    }
+
+    // Live execution across pages with memory loads (branch hints active),
+    // chaining (tail call or v1 loop), region entry at member m > 0, and
+    // exit-driven region growth using the patched slot and grow constants.
+    var ms: [2]Machine = .{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+    defer for (&ms) |*mm| mm.deinit();
+    for (&ms) |*mm| {
+        mm.mapData(0x40000, 1);
+        // Page 1 and page 2 each hold two blocks so member indices 0 and 1 both get entered via chaining.
+        mm.code(0x10000, &.{
+            ldr_x0, add_x0, str_x0, b(0x1000c, 0x20000),
+            ldr_x0, add_x0, str_x0, b(0x1001c, 0x20010),
+        });
+        mm.code(0x20000, &.{
+            ldr_x0, add_x0, str_x0, b(0x2000c, 0x10010),
+            ldr_x0, add_x0, str_x0, b(0x2001c, 0x10000),
+        });
+        mm.regs.x[6] = 0x40000;
+        mm.regs.pc = 0x10000;
+        mm.cpu.priv.jit.grow_threshold = 40;
+    }
+    const T = &ms[0];
+    const R = &ms[1];
+    try t.expectEqual(@as(u32, mach.EV_BUDGET), T.run(20000));
+    try t.expectEqual(@as(u32, mach.EV_BUDGET), R.runRef(20000));
+    try t.expectEqual(R.cpu.icount, T.cpu.icount);
+    try t.expect(std.mem.eql(u8, std.mem.asBytes(&T.regs), std.mem.asBytes(&R.regs)));
+    try t.expectEqualSlices(u8, R.at(0x40000)[0..8], T.at(0x40000)[0..8]);
+    if (T.cpu.priv.jit.chain) {
+        try t.expect(T.cpu.priv.jit.exit_grows > 0);
+    }
 }

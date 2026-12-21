@@ -46,7 +46,7 @@ jobs:
             sudo tee /etc/apt/sources.list.d/llvm-22.list >/dev/null
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends \
-            clang-22 lld-22 llvm-22 cmake ninja-build flex bison bc m4 e2fsprogs patch meson pkg-config qemu-user
+            clang-22 lld-22 llvm-22 cmake ninja-build flex bison bc m4 e2fsprogs patch meson pkg-config
           echo /usr/lib/llvm-22/bin >> "$GITHUB_PATH"
 
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
@@ -133,7 +133,7 @@ jobs:
 
       # Run zig build test after binaryen so a64-test.mjs also verifies the memory32 lowered JIT harness.
       - name: Run Zig A64 and JIT test suites
-        run: zig build test -Dcpu=baseline 2>&1 | tee smoke-logs/zig-build-test.log
+        run: zig build test 2>&1 | tee smoke-logs/zig-build-test.log
 
       # Exact key only so a tree with another patch series is never reused.
       - name: Restore the kernel tree

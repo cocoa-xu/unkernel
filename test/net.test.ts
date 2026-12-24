@@ -682,6 +682,116 @@ test("Wisp handshake headers: none by default, `headers` sent as given", async (
 	}
 });
 
+test("Wisp backend hostRules: exact match, strict wildcard boundary, bare IP rejection, per-rule ports, and blocked log", async () => {
+	await withWisp(async (_b, seen, url) => {
+		const logs: string[] = [];
+		const b = wispBackend(url, {
+			hostRules: ["echo.test:7|8080", "*.sub.test:443", "anyport.test"],
+			log: (m) => logs.push(m),
+		});
+		try {
+			// Allowed exact host + matching port reaches the server.
+			const [echoIp] = await b.lookup("echo.test");
+			const ok = collect(b, echoIp!, 7);
+			ok.h.write(new TextEncoder().encode("hi bye"));
+			assert.equal(await ok.closed, null);
+			assert.equal(ok.data, "hi bye");
+			assert.deepEqual(seen.hosts, ["echo.test:7"]);
+
+			// Wrong port on an allowed host is blocked locally without CONNECT.
+			const badPort = collect(b, echoIp!, 443);
+			assert.match((await badPort.closed)!.message, /blocked by policy/);
+			assert.ok(logs.includes("[net] wisp blocked: echo.test:443"), logs.join("\n"));
+
+			// Strict *.sub.test boundary: rejects bare sub.test and evil-sub.test.
+			for (const blocked of ["sub.test", "evil-sub.test", "other.test"]) {
+				const [ip] = await b.lookup(blocked);
+				const r = collect(b, ip!, 443);
+				assert.match((await r.closed)!.message, /blocked by policy/);
+				assert.ok(logs.includes(`[net] wisp blocked: ${blocked}:443`), logs.join("\n"));
+			}
+
+			// Valid subdomain on wrong port is blocked; valid subdomain (case-insensitive, trailing dot) on 443 reaches the server.
+			const [subIp] = await b.lookup("A.B.Sub.Test.");
+			const subBadPort = collect(b, subIp!, 80);
+			assert.match((await subBadPort.closed)!.message, /blocked by policy/);
+			assert.ok(logs.includes("[net] wisp blocked: A.B.Sub.Test.:80"), logs.join("\n"));
+
+			const subOk = collect(b, subIp!, 443);
+			assert.match((await subOk.closed)!.message, /connection refused/);
+			assert.ok(seen.hosts.includes("A.B.Sub.Test.:443"), seen.hosts.join(", "));
+
+			// Rule without ports allows any port.
+			const [anyIp] = await b.lookup("anyport.test");
+			const anyOk = collect(b, anyIp!, 12345);
+			assert.match((await anyOk.closed)!.message, /connection refused/);
+			assert.ok(seen.hosts.includes("anyport.test:12345"), seen.hosts.join(", "));
+
+			// Bare IPv4 and IPv6 literals are always rejected when hostRules is non-empty.
+			for (const ipLit of ["1.2.3.4", "127.0.0.1", "::1", "[2001:db8::1]"]) {
+				const r = collect(b, ipLit, 443);
+				assert.match((await r.closed)!.message, /blocked by policy/);
+				assert.ok(logs.includes(`[net] wisp blocked: ${ipLit}:443`), logs.join("\n"));
+			}
+
+			// None of the locally blocked destinations were sent to the server.
+			assert.deepEqual(seen.hosts, ["echo.test:7", "A.B.Sub.Test.:443", "anyport.test:12345"]);
+
+			// NetSpec backend.hostRules is forwarded by buildNet() / coreDevices.
+			const specLogs: string[] = [];
+			const stack = buildNet(
+				{ kind: "net", backend: { kind: "wisp", servers: url, hostRules: ["echo.test:7"] } },
+				coreDevices,
+				{ log: (m) => specLogs.push(m), onDiskError: () => {} },
+			)!;
+			try {
+				const out: ReturnType<typeof parse>[] = [];
+				stack.output = (f) => out.push(parse(f));
+				stack.send(tcp(40200, ip4("1.2.3.4"), 443, 100, 0, 2));
+				await until(() => out.length === 1);
+				assert.equal(out[0]!.flags, 4 | 16, "bare IP refused via buildNet hostRules");
+				assert.ok(specLogs.includes("[net] wisp blocked: 1.2.3.4:443"), specLogs.join("\n"));
+			} finally {
+				stack.close();
+			}
+		} finally {
+			b.close();
+		}
+	});
+});
+
+test("Wisp backend: server CLOSE 0x48 logs blocked host:port even without client hostRules", async () => {
+	const http = createHttpServer((_req, res) => res.writeHead(404).end());
+	http.on("upgrade", (req, socket, head) => {
+		const pkt = (type: number, id: number, payload: ArrayLike<number>) => {
+			const buf = Buffer.alloc(5 + payload.length);
+			buf[0] = type; buf.writeUInt32LE(id, 1); buf.set(payload, 5);
+			return buf;
+		};
+		const ws = acceptWebSocket(req, socket, head, (m) => {
+			if (m[0] === 0x01) {
+				const id = m.readUInt32LE(1);
+				ws.send(pkt(0x04, id, [0x48]));
+			}
+		}, () => {});
+		ws.send(pkt(0x03, 0, [4, 0, 0, 0]));
+	});
+	await new Promise<void>((r) => http.listen(0, "127.0.0.1", r));
+	const url = `ws://127.0.0.1:${(http.address() as AddressInfo).port}/`;
+	const logs: string[] = [];
+	const b = wispBackend(url, { log: (m) => logs.push(m) });
+	try {
+		const [ip] = await b.lookup("blocked.example");
+		const c = collect(b, ip!, 8443);
+		assert.match((await c.closed)!.message, /blocked by the proxy/);
+		assert.ok(logs.includes("[net] wisp blocked: blocked.example:8443"), logs.join("\n"));
+	} finally {
+		b.close();
+		http.closeAllConnections();
+		http.close();
+	}
+});
+
 // --- a layer-3 tunnel beside the backend (net-tunnel.ts) ---
 
 const TUN = ip4("100.64.0.5"), PEER = ip4("100.64.0.7"), NOWHERE = ip4("100.64.0.99"), SUBNET_HOST = ip4("192.168.7.1");

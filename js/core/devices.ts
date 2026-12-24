@@ -125,6 +125,8 @@ export interface NetSpec extends SpecCommon {
 			kind: "wisp"; servers: string | string[]; headers?: Record<string, string>;
 			/** Plain HTTP to these host names is answered with fetch() from these base URLs (net-fetch.ts fetchRoutes()). */
 			routes?: Record<string, string>;
+			/** Optional client-side allowlist of `host[:port1|port2]` rules (exact host or `*.domain`; bare IPs refused). */
+			hostRules?: string[];
 		};
 	/** TCP and UDP to the gateway (10.0.2.2) go to the host's 127.0.0.1 (direct only). */
 	hostLoopback?: boolean;
@@ -210,7 +212,7 @@ export const coreDevices: DeviceRegistry = {
 	backends: {
 		offline: () => offlineBackend(),
 		wisp: (spec: Extract<NetBackendSpec, { kind: "wisp" }>, ctx: DeviceContext) =>
-			wispBackend(spec.servers, { headers: spec.headers, log: ctx.log }),
+			wispBackend(spec.servers, { headers: spec.headers, hostRules: spec.hostRules, log: ctx.log }),
 	},
 };
 

@@ -51,6 +51,7 @@
 
 import type { Kernel, NetDevice } from "./kernel.ts";
 import { fold, sum16 } from "./net-checksum.ts";
+import { IROH_SERVICE_NET_PREFIX } from "./net-iroh.ts";
 import { FRAG_NEEDED, RewrittenFlows, TUNNEL_MTU, newTunnelStats, tunnelEgress, tunnelIngress, tunnelPass, type NetTunnelStats } from "./net-tunnel.ts";
 import { errorText } from "./output.ts";
 
@@ -124,6 +125,8 @@ export interface NetBackend {
 	connect(addr: { host: string; port: number }, ev: NetConnectionEvents): NetConnection;
 	udp?(addr: { host: string; port: number }, ev: NetDatagramEvents): NetDatagramSocket;
 	lookup(name: string): Promise<string[]>;
+	/** Optional synchronous ownership check so names like *.iroh bypass tunnel exitDNS forwarding. */
+	ownsName?(name: string): boolean;
 	ping?(host: string, timeoutMs: number): Promise<boolean>;
 	close?(): void;
 	saveState?(): NetBackendState | undefined;
@@ -320,6 +323,7 @@ interface Segment {
 
 /** What sendTcp needs of a connection (a TcpConn, or a stand-in for a reset). */
 interface TcpEndpoint {
+	gip: number;
 	ip: number;
 	port: number;
 	gport: number;
@@ -331,6 +335,7 @@ interface TcpEndpoint {
 class TcpConn implements TcpEndpoint {
 	stack: NetStack;
 	key: string;
+	gip: number;
 	gport: number;
 	ip: number;
 	port: number;
@@ -355,9 +360,10 @@ class TcpConn implements TcpEndpoint {
 	lastWnd: number;
 	handle: NetConnection | undefined;
 
-	constructor(stack: NetStack, key: string, gport: number, ip: number, port: number, seg: Segment) {
+	constructor(stack: NetStack, key: string, gip: number, gport: number, ip: number, port: number, seg: Segment) {
 		this.stack = stack;
 		this.key = key;
+		this.gip = gip;          // guest source IP (10.0.2.15 or tunnel address when exitNode routes ownRange)
 		this.gport = gport;      // guest port
 		this.ip = ip;            // remote (as seen by the guest)
 		this.port = port;
@@ -716,7 +722,7 @@ export class NetStack implements NetDevice {
 	 */
 	ownRange(ip: number): boolean {
 		return ((ip & this.mask) >>> 0) === this.net || ip >>> 24 === 0 || ip >>> 24 === 127 || ip >>> 28 >= 14
-			|| ip === QUAD100 || ip >>> 17 === 0x6309 || ip >>> 8 === 0xc63364;
+			|| ip === QUAD100 || ip >>> 17 === 0x6309 || ip >>> 8 === 0xc63364 || ip >>> 8 === IROH_SERVICE_NET_PREFIX;
 	}
 
 	backendHost(ip: number): string | null {
@@ -962,14 +968,14 @@ export class NetStack implements NetDevice {
 	sendTcp(c: TcpEndpoint, flags: number, seq: number, payloadLen: number, opts: Uint8Array | null, wnd: number): void {
 		const olen = opts ? opts.length : 0;
 		const hl = 20 + olen;
-		const [f, dv] = this.ipFrame(c.ip, this.guest, PROTO_TCP, hl + payloadLen);
+		const [f, dv] = this.ipFrame(c.ip, c.gip, PROTO_TCP, hl + payloadLen);
 		dv.setUint16(34, c.port); dv.setUint16(36, c.gport);
 		dv.setUint32(38, seq); dv.setUint32(42, flags & ACK ? c.rcvNxt : 0);
 		f[46] = (hl / 4) << 4; f[47] = flags;
 		dv.setUint16(48, wnd);
 		if (opts) f.set(opts, 54);
 		if (payloadLen) c.sendq!.copyTo(f, 34 + hl, seqDiff(seq, c.sndUna), payloadLen);
-		dv.setUint16(50, this.l4csum(f, c.ip, this.guest, PROTO_TCP, 34, hl + payloadLen));
+		dv.setUint16(50, this.l4csum(f, c.ip, c.gip, PROTO_TCP, 34, hl + payloadLen));
 		this.emit(f);
 	}
 
@@ -1149,9 +1155,11 @@ export class NetStack implements NetDevice {
 		const name = labels.join(".");
 		this.stats.dns++;
 		let rcode = 0, addrs: string[] = [];
-		const own = qclass === 1 ? this.tunnel?.resolve?.(name.toLowerCase()) : undefined;
-		// An exit node: other names (not AAAA: the guest has no IPv6) go through the tunnel to real servers, never to the backend.
-		const exit = own === undefined && qtype !== 28 ? this.tunnel?.exitDNS : undefined;
+		const lowerName = name.toLowerCase();
+		const backendOwns = qclass === 1 && Boolean(this.backend.ownsName?.(lowerName));
+		const own = qclass === 1 && !backendOwns ? this.tunnel?.resolve?.(lowerName) : undefined;
+		// An exit node forwards other names (not AAAA and not backend-owned domains like *.iroh) through the tunnel.
+		const exit = !backendOwns && own === undefined && qtype !== 28 ? this.tunnel?.exitDNS : undefined;
 		if (exit) {
 			const r = await this.dnsForward(q.slice(), exit);
 			const st = this.stats.tunnel!;
@@ -1193,7 +1201,7 @@ export class NetStack implements NetDevice {
 
 	// --- TCP ---------------------------------------------------------------------
 
-	tcpInput(f: Uint8Array, dv: DataView, _src: number, dst: number, l4: number, end: number): void {
+	tcpInput(f: Uint8Array, dv: DataView, src: number, dst: number, l4: number, end: number): void {
 		if (end - l4 < 20) return;
 		const hl = (f[l4 + 12]! >> 4) * 4;
 		const seg: Segment = {
@@ -1215,7 +1223,7 @@ export class NetStack implements NetDevice {
 				if (kind === 3) seg.wscale = Math.min(f[i + 2]!, 14);
 				i += Math.max(2, f[i + 1]!);
 			}
-			c = new TcpConn(this, key, seg.sport, dst, seg.dport, seg);
+			c = new TcpConn(this, key, src, seg.sport, dst, seg.dport, seg);
 			this.tcp.set(key, c);
 			this.stats.tcpOpened++;
 			c.connect();
@@ -1224,7 +1232,7 @@ export class NetStack implements NetDevice {
 		if (c) return c.input(seg, payload);
 		if (seg.flags & RST) return;
 		// No such connection: reset.
-		const fake: TcpEndpoint = { ip: dst, port: seg.dport, gport: seg.sport, rcvNxt: 0, sndUna: 0, sendq: null };
+		const fake: TcpEndpoint = { gip: src, ip: dst, port: seg.dport, gport: seg.sport, rcvNxt: 0, sndUna: 0, sendq: null };
 		if (seg.flags & ACK) {
 			this.sendTcp(fake, RST, seg.ack, 0, null, 0);
 		} else {

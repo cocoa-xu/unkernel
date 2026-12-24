@@ -35,6 +35,7 @@ import type { ExitResult, Kernel } from "./kernel.ts";
 import { CowDisk, type BlockDevice } from "./block.ts";
 import { OpfsDisk } from "./opfs-disk.ts";
 import { BootError } from "./load.ts";
+import { createIrohOverlayBackend, type IrohWorkerOverlay } from "./net-iroh.ts";
 import { RemoteTunnel } from "./net-tunnel.ts";
 import type { DisplayMode, DisplaySize } from "./display.ts";
 import type { SoundChunk, SoundSink, SoundSource } from "./sound.ts";
@@ -239,6 +240,7 @@ function cloneableExit(res: ExitResult): WorkerExit {
 export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}): void {
 	let instance: KernelInstance | undefined;
 	let tunnel: RemoteTunnel | undefined;
+	let irohOverlay: IrohWorkerOverlay | undefined;
 	let booting = false;
 	const abort = new AbortController();
 	const post = (msg: FromWorker, transfer?: ArrayBuffer[]) => port.post(msg, transfer);
@@ -520,6 +522,17 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 				distro: spec.distro,
 				net: spec.net,
 				netTunnel: tunnel,
+				wrapNetBackend: spec.netIroh
+					? (inner) => {
+						irohOverlay = createIrohOverlayBackend(
+							inner,
+							spec.netIroh!,
+							(m, transfer) => post({ t: "iroh", m }, transfer),
+							{ log: (msg) => post({ t: "log", msg }) },
+						);
+						return irohOverlay;
+					}
+					: undefined,
 				onDiskError: (index, err) => {
 					const e = err as Error | undefined;
 					post({ t: "disk-error", index, error: { name: e?.name ?? "Error", message: e?.message ?? String(err), stack: e?.stack } });
@@ -868,6 +881,9 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 			break;
 		case "tunnel-config":
 			tunnel?.configure(msg.config);
+			break;
+		case "iroh":
+			irohOverlay?.handleMessage(msg.m);
 			break;
 		case "serial":
 			if (instance) for (const m of msg.ops) instance.kernel.serial.receive(m);

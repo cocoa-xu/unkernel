@@ -13,7 +13,8 @@
 // The platform starts the worker (Platform.spawnWorker: node/worker.ts,
 // web/worker.ts).
 
-import { isDiskSpec, isNetSpec, startTailscale, type DiskSpec, type DiskState, type NetSpec, type SkippedDisk } from "./devices.ts";
+import { isDiskSpec, isNetSpec, startIroh, startTailscale, type DiskSpec, type DiskState, type NetSpec, type SkippedDisk } from "./devices.ts";
+import { IrohHostBridge, type IrohSpec, type IrohTransport } from "./net-iroh.ts";
 import type { TailscaleClient } from "./tailscale/client.ts";
 import { distroSpecOf, readOnlySpec, type DistroInfo } from "./distro.ts";
 import type { DisplayFrame, DisplayMode, DisplayOption, DisplaySize } from "./display.ts";
@@ -292,6 +293,7 @@ export class WorkerKernel implements KernelHandle {
 	#vk: VkHost | undefined;
 	#va: VaHost | undefined;
 	#tailscale: TailscaleClient | undefined;
+	#iroh: IrohHostBridge | undefined;
 	#tunnelOut: Uint8Array[] = [];
 	#gpu: GpuRenderer | undefined;
 	#shm: ShmClient | undefined;
@@ -563,6 +565,9 @@ export class WorkerKernel implements KernelHandle {
 		case "tunnel-reset":
 			this.#tailscale?.guestReset();
 			break;
+		case "iroh":
+			this.#iroh?.receive(m.m);
+			break;
 		case "serial":
 			if (this.#serial) for (const op of m.ops) this.#serial.receive(op);
 			break;
@@ -707,6 +712,24 @@ export class WorkerKernel implements KernelHandle {
 		return this.#tailscale;
 	}
 
+	/** @internal The Iroh transport of `net.iroh`, bridged to the worker's IrohWorkerOverlay. */
+	attachIroh(transport: IrohTransport): void {
+		if (this.#result) {
+			void transport.close();
+			return;
+		}
+		this.#iroh = new IrohHostBridge(
+			transport,
+			(m, transfer) => { if (!this.#result) this.#endpoint.post({ t: "iroh", m }, transfer); },
+			this.#log,
+		);
+	}
+
+	/** The guest's Iroh transport when `net.iroh` is configured, on this thread as inline. */
+	get iroh(): IrohTransport | undefined {
+		return this.#iroh?.transport;
+	}
+
 	/**
 	 * Handle worker's post-SHA-256 mount restoration request: validate mounts
 	 * against `this.#bootMounts` and restore them on this thread before `kw_resume()`.
@@ -793,6 +816,7 @@ export class WorkerKernel implements KernelHandle {
 		this.#vk?.shutdown();
 		this.#va?.shutdown();
 		void this.#tailscale?.close();
+		void this.#iroh?.close();
 		this.#commands.shutdown();
 		this.#mounts.shutdown();
 		this.#vsock?.shutdown();
@@ -1370,6 +1394,8 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 	});
 	let spec: WorkerBootSpec, transfer: ArrayBuffer[];
 	let tailscale: TailscaleClient | undefined;
+	let iroh: IrohTransport | undefined;
+	let netIroh: IrohSpec | undefined;
 	let sentPrepare = false;
 	const inputAbort = opts.initrd == null ? undefined : new AbortController();
 	const inputSignal = inputAbort && signal ? AbortSignal.any([inputAbort.signal, signal]) : inputAbort?.signal ?? signal;
@@ -1411,17 +1437,28 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 		const [restore, restoreTransfer] = earlyIsSource
 			? [undefined, [] as ArrayBuffer[]]
 			: toWorkerRestore(opts.restore, !!opts.transferRestore, platform);
-		// net.tailscale: the node runs here; the worker's NetStack passes its packets (attachTailscale()).
+		// Both net.tailscale and net.iroh run on the owner thread and bridge to the worker's NetStack.
 		let net = opts.net as NetSpec | undefined;
 		if (net?.tailscale) {
 			tailscale = await startTailscale(platform.tailscale, net.tailscale, opts.onTailscale, log);
 			net = { ...net };
 			delete net.tailscale;
 		}
+		if (net?.iroh) {
+			const rawIroh = net.iroh;
+			iroh = await startIroh(opts.irohLoader, rawIroh, opts.onIroh, log);
+			net = { ...net };
+			delete net.iroh;
+			netIroh = {
+				...(rawIroh.relayURL ? { relayURL: rawIroh.relayURL } : {}),
+				...(rawIroh.exitProxyTicket ? { exitProxyTicket: rawIroh.exitProxyTicket } : {}),
+				...(Array.isArray(rawIroh.services) ? { services: rawIroh.services.map((s) => ({ ...s })) } : {}),
+			};
+		}
 		spec = {
 			kernel, initrd,
 			...(sentPrepare ? { prepared: true } : { disks, distro }),
-			net, netTunnel: tailscale?.tunnelConfig(),
+			net, netTunnel: tailscale?.tunnelConfig(), netIroh,
 			...(typeof kernel === "string" ? { kernelFetch: kernelFetchOf(opts) } : {}),
 			cmdline: opts.cmdline,
 			memoryMiB: opts.memoryMiB ?? platform.defaultMemoryMiB?.() ?? 2048,
@@ -1455,6 +1492,7 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 	} catch (e) {
 		inputAbort?.abort(e);
 		void tailscale?.close();
+		void iroh?.close();
 		await vm.abandon((e as Error)?.message ?? String(e), sentPrepare);
 		throw e;
 	}
@@ -1471,6 +1509,7 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 		const retry = compileHere && (typeof src === "string" || src instanceof URL || src instanceof ArrayBuffer || ArrayBuffer.isView(src));
 		if (!retry) {
 			void tailscale?.close();
+			void iroh?.close();
 			await vm.abandon((e as Error)?.message ?? String(e), sentPrepare);
 			throw new BootError("support", `cannot send the kernel to the worker: ${(e as Error)?.message ?? e}`, { cause: e });
 		}
@@ -1480,11 +1519,13 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 			endpoint.post({ t: "boot", spec: { ...spec, kernel, compileMs: undefined } }, [...transfer, ...kernelTransfer]);
 		} catch (e2) {
 			void tailscale?.close();
+			void iroh?.close();
 			await vm.abandon((e2 as Error)?.message ?? String(e2), sentPrepare);
 			throw e2;
 		}
 	}
 	if (tailscale) vm.attachTailscale(tailscale, (opts.net as NetSpec).tailscale?.guestAddress !== false);
+	if (iroh) vm.attachIroh(iroh);
 	// transferRestore with shared memory: given up as a transferred buffer would be (detached), so
 	// what keeps the caller's options does not keep the machine's memory a second time.
 	const m = opts.restore && isKernelSnapshot(opts.restore) ? opts.restore.memory : undefined;

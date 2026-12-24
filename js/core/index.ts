@@ -21,6 +21,8 @@ export type { NetTunnelConfig, NetTunnelStats } from "./net-tunnel.ts";
 export { createTailscaleClient, loadTailscale } from "./tailscale-load.ts";
 export type { ControlState as TailscaleControlState, TailscaleClient, TailscaleClientOptions, TailscaleEvent, TailscaleExitNodeStatus, TailscaleExitStatus, TailscalePeerStatus, TailscaleRegionStatus, TailscaleState, TailscaleStats, TailscaleStatus } from "./tailscale/client.ts";
 export { wispBackend } from "./net-wisp.ts";
+export { DUMBPIPE_ALPN, DUMBPIPE_HANDSHAKE, IROH_HTTP_PROXY_ALPN, IROH_SERVICE_NET_PREFIX, IrohHostBridge, buildHttpConnectRequest, createIrohOverlayBackend, readHttpConnectResponse } from "./net-iroh.ts";
+export type { IrohEvent, IrohFromWorker, IrohLoader, IrohServiceSpec, IrohSpec, IrohState, IrohStatus, IrohStreamHandle, IrohToWorker, IrohTransport, IrohWorkerOverlay } from "./net-iroh.ts";
 export { offlineBackend } from "./net.ts";
 export type { WispBackend, WispBackendOptions } from "./net-wisp.ts";
 export { fetchRoutes } from "./net-fetch.ts";

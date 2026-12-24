@@ -27,8 +27,9 @@ import type { VaHost, VaOption } from "./va.ts";
 import { Kernel, bundledBoot, moduleIsMemory64, type ExitResult, type KernelStats, type MemoryStage, type NetDevice } from "./kernel.ts";
 import { BootError, kernelFetchOf, loadBytes, loadKernelModule, type BytesSource, type DownloadProgress, type FetchInit, type KernelSource } from "./load.ts";
 import { NetStack, type NetBackend, type NetStats, type NetTunnel } from "./net.ts";
+import { createIrohOverlayBackend, IrohHostBridge, type IrohEvent, type IrohLoader, type IrohTransport, type IrohWorkerOverlay } from "./net-iroh.ts";
 import type { TailscaleClient, TailscaleEvent } from "./tailscale/client.ts";
-import { buildNet, isNetSpec, startTailscale, type DeviceRegistry, type DiskSpec, type NetSpec, type SkippedDisk } from "./devices.ts";
+import { buildNet, isNetSpec, startIroh, startTailscale, type DeviceRegistry, type DiskSpec, type NetSpec, type SkippedDisk } from "./devices.ts";
 import { openDisks, type DistroDisk, type DistroInfo, type DistroSource } from "./distro.ts";
 import { ConsoleOutput } from "./output.ts";
 import { isKernelSnapshot, isSnapshotSource, openSnapshotSource, parseSnapshotHeader, snapshotCpuMismatch, type KernelSnapshot, type OpenSnapshotOptions, type OpenedSnapshotSource, type RestoreSource, type SnapshotHeader, type SnapshotOptions } from "./snapshot.ts";
@@ -175,8 +176,14 @@ export interface CreateKernelOptions {
 	 * node's keys), "authurl" (interactive login: open it), "status".
 	 */
 	onTailscale?: (event: TailscaleEvent) => void;
+	/** Lazy loader that creates an IrohTransport when `net.iroh` is configured. */
+	irohLoader?: IrohLoader;
+	/** Status and error events emitted by the `net.iroh` transport. */
+	onIroh?: (event: IrohEvent) => void;
 	/** @internal A tunnel for a `net` spec (a kernel worker's RemoteTunnel, whose Tailscale node runs on the owner). */
 	netTunnel?: NetTunnel;
+	/** @internal Wraps the NetBackend built from a `net` spec (used by worker-serve for Iroh overlay). */
+	wrapNetBackend?: (inner: NetBackend) => NetBackend;
 	/** A disk built from a spec failed to save a flush (e.g. QuotaExceededError; the guest gets EIO for it). */
 	onDiskError?: (index: number, error: unknown) => void;
 	/**
@@ -735,6 +742,8 @@ export interface KernelHandle {
 	readonly va: VaHost | undefined;
 	/** With `net.tailscale`: the guest's Tailscale node (status(), resolve(), logout()); on this thread in both modes, closed at exit. */
 	readonly tailscale: TailscaleClient | undefined;
+	/** The guest's Iroh transport when `net.iroh` is configured, on this thread in both modes and closed at exit. */
+	readonly iroh: IrohTransport | undefined;
 }
 
 /** The serial option's `attach`: backend i to slot i (one that cannot be attached is logged). */
@@ -826,6 +835,7 @@ export class KernelInstance implements KernelHandle {
 	#vk: VkHost | undefined;
 	#va: VaHost | undefined;
 	#tailscale: TailscaleClient | undefined;
+	#iroh: IrohHostBridge | undefined;
 
 	/** @internal Use createKernel(). */
 	constructor(kernel: Kernel, module: WebAssembly.Module, cmdline: string, net: NetDevice | undefined, compileMs: number) {
@@ -850,6 +860,7 @@ export class KernelInstance implements KernelHandle {
 			else this.#usb?.shutdown();
 			this.#closeNet();
 			void this.#tailscale?.close();
+			void this.#iroh?.close();
 			this.#out.close();
 			void this.closeOwnedDisks();
 			return res;
@@ -913,6 +924,17 @@ export class KernelInstance implements KernelHandle {
 	/** With `net.tailscale`: the guest's Tailscale node, or undefined. */
 	get tailscale(): TailscaleClient | undefined {
 		return this.#tailscale;
+	}
+
+	/** @internal The Iroh bridge of `net.iroh`, closed at exit. */
+	attachIroh(iroh: IrohHostBridge | undefined): void {
+		this.#iroh = iroh;
+		if (iroh && this.kernel.result) void iroh.close();
+	}
+
+	/** The guest's Iroh transport when `net.iroh` is configured, or undefined. */
+	get iroh(): IrohTransport | undefined {
+		return this.#iroh?.transport;
 	}
 
 	/** @internal createKernel's `vk`, once the kernel runs. */
@@ -1510,13 +1532,30 @@ export async function bootLocalKernel(
 	const cmdline = kernelArg(initArgs, codeCacheArg(opts.codeCacheMiB));
 
 	let tailscale: TailscaleClient | undefined;
+	let irohBridge: IrohHostBridge | undefined;
 	let net: NetDevice | undefined;
 	try {
 		if (isNetSpec(opts.net) && opts.net.tailscale && !opts.netTunnel) tailscale = await startTailscale(platform.tailscale, opts.net.tailscale, opts.onTailscale, log);
-		net = !opts.net ? undefined : isNetSpec(opts.net) ? buildNet(opts.net, platform.devices, devCtx, opts.netTunnel ?? tailscale)
+		let wrapBackend = opts.wrapNetBackend;
+		if (isNetSpec(opts.net) && opts.net.iroh && !wrapBackend) {
+			const irohSpec = opts.net.iroh;
+			const transport = await startIroh(opts.irohLoader, irohSpec, opts.onIroh, log);
+			let overlay: IrohWorkerOverlay | undefined;
+			irohBridge = new IrohHostBridge(transport, (m) => overlay?.handleMessage(m), log);
+			wrapBackend = (inner) => {
+				overlay = createIrohOverlayBackend(inner, irohSpec, (m) => irohBridge?.receive(m), { log });
+				return overlay;
+			};
+		}
+		net = !opts.net ? undefined : isNetSpec(opts.net) ? buildNet(opts.net, platform.devices, devCtx, opts.netTunnel ?? tailscale, wrapBackend)
 			: isBackend(opts.net) ? new NetStack({ backend: opts.net, log: opts.log }) : opts.net;
+		if (!net && irohBridge) {
+			void irohBridge.close();
+			irohBridge = undefined;
+		}
 	} catch (e) {
 		void tailscale?.close();
+		void irohBridge?.close();
 		await Promise.all(owned.map(closeDisk));
 		if (opened) await opened.close().catch(() => {});
 		throw e;
@@ -1620,11 +1659,13 @@ export async function bootLocalKernel(
 		instance = new KernelInstance(kernel, module, cmdline, net, compileMs);
 	} catch (e) {
 		void tailscale?.close();
+		void irohBridge?.close();
 		await Promise.all(owned.map(closeDisk));
 		if (opened) await opened.close().catch(() => {});
 		throw e;
 	}
 	instance.attachTailscale(tailscale);
+	instance.attachIroh(irohBridge);
 	if (vsock) instance.attachVsock(vsock);
 	if (vsock && distro) watchDefaultUser(vsock, log);
 	instance.attachSerial(serialHost);

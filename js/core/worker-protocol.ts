@@ -12,6 +12,7 @@
 // existing ones.
 
 import type { DiskSpec, DiskState, NetSpec, SkippedDisk } from "./devices.ts";
+import type { IrohFromWorker, IrohSpec, IrohToWorker } from "./net-iroh.ts";
 import type { NetTunnelConfig } from "./net-tunnel.ts";
 import type { DistroInfo } from "./distro.ts";
 import type { DisplayMode, DisplaySize } from "./display.ts";
@@ -73,6 +74,11 @@ export interface WorkerBootSpec {
 	 * its later routes and names as "tunnel-config".
 	 */
 	netTunnel?: NetTunnelConfig;
+	/**
+	 * The net spec's `iroh` transport runs on the owner (stripped from `net` and without secretKeyHex);
+	 * the worker wraps NetStack's backend with createIrohOverlayBackend and bridges streams via "iroh" messages.
+	 */
+	netIroh?: IrohSpec;
 	/** Milliseconds between stats snapshots while running. */
 	statsIntervalMs: number;
 	/** Milliseconds the owner took to load and compile the kernel, when it did (the worker's stats report it). */
@@ -217,6 +223,8 @@ export type ToWorker =
 	| { t: "tunnel"; packets: Uint8Array[] }
 	/** netTunnel: the tunnel's address, routes, names and exit node DNS servers, whenever they change. */
 	| { t: "tunnel-config"; config: NetTunnelConfig }
+	/** Stream events and incoming bytes from the owner's IrohHostBridge. */
+	| { t: "iroh"; m: IrohToWorker }
 	/** A kwshm call (shm.ts) for the worker's ShmDevice; answered by "shm-result" with the same rid. */
 	| { t: "shm"; rid: number; call: ShmCall }
 	/** kwserial, the ports' end (the owner's SerialHost) to the kernel's (SerialDevice.receive()), in order. */
@@ -299,6 +307,8 @@ export type FromWorker =
 	| { t: "tunnel"; packets: Uint8Array[] }
 	/** netTunnel: the guest set its network up again (a DHCP discover): the owner configures its tunnel address again. */
 	| { t: "tunnel-reset" }
+	/** Guest stream open, write, end, close, and pause requests for the owner's IrohHostBridge. */
+	| { t: "iroh"; m: IrohFromWorker }
 	/** virtio-gpu 3D: a command for the owner's renderer (data transferred), answered by "gpu-reply" when it has a rid. */
 	| { t: "gpu"; req: GpuRequest; rid?: number }
 	/** virtio-gpu 3D: the guest's first 3D use: load the renderer if it is not loaded or loading ("gpu-init" follows). */

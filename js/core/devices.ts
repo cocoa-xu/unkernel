@@ -37,6 +37,7 @@ import { BootError } from "./load.ts";
 import { NetStack, offlineBackend, type NetBackend, type NetTunnel } from "./net.ts";
 import type { ControlState } from "./tailscale/control.ts";
 import type { TailscaleClient, TailscaleEvent } from "./tailscale/client.ts";
+import type { IrohEvent, IrohLoader, IrohSpec, IrohTransport } from "./net-iroh.ts";
 import { fetchRoutes } from "./net-fetch.ts";
 import { wispBackend } from "./net-wisp.ts";
 
@@ -141,6 +142,12 @@ export interface NetSpec extends SpecCommon {
 	 * createKernel's `onTailscale`.
 	 */
 	tailscale?: TailscaleSpec;
+	/**
+	 * Optional Iroh QUIC stream overlay beside `backend` (and compatible with `tailscale`).
+	 * Routes configured `<alias>.iroh` services (203.0.113.0/24) via dumbpipe or custom ALPN,
+	 * and optionally proxies arbitrary outbound TCP via an `iroh-http-proxy/1` exit proxy.
+	 */
+	iroh?: IrohSpec;
 }
 
 /** A Tailscale node for the guest (NetSpec.tailscale; tailscale/client.ts TailscaleClientOptions). */
@@ -291,20 +298,42 @@ export async function buildDisks(items: ReadonlyArray<BlockDevice | DiskSpec>, r
 }
 
 /** Build the network device of a spec; `tunnel` is the spec's `tailscale` (or a worker's RemoteTunnel), built by the caller. */
-export function buildNet(spec: NetSpec, registry: DeviceRegistry | undefined, ctx: Omit<DeviceContext, "index">, tunnel?: NetTunnel): NetStack | undefined {
+export function buildNet(
+	spec: NetSpec,
+	registry: DeviceRegistry | undefined,
+	ctx: Omit<DeviceContext, "index">,
+	tunnel?: NetTunnel,
+	wrapBackend?: (inner: NetBackend) => NetBackend,
+): NetStack | undefined {
 	checkVersion(spec, "net");
 	const make = registry?.backends[spec.backend.kind] as ((s: NetBackendSpec, c: DeviceContext) => NetBackend) | undefined;
 	try {
 		if (!make) throw new BootError("support", `network backend "${spec.backend.kind}" is not available on this platform`);
 		if (spec.tailscale && !tunnel) throw new BootError("support", "net.tailscale: this platform cannot load the Tailscale client (Platform.tailscale)");
+		if (spec.iroh && !wrapBackend) throw new BootError("support", "net.iroh: no irohLoader was supplied to createKernel");
 		const inner = make(spec.backend, { ...ctx, index: 0 });
 		const routes = spec.backend.kind === "wisp" ? spec.backend.routes : undefined;
-		const backend = routes && Object.keys(routes).length ? fetchRoutes(inner, routes, { log: ctx.log }) : inner;
+		let backend: NetBackend = routes && Object.keys(routes).length ? fetchRoutes(inner, routes, { log: ctx.log }) : inner;
+		if (wrapBackend) backend = wrapBackend(backend);
 		return new NetStack({ backend, tunnel, hostLoopback: spec.hostLoopback, mtu: spec.mtu, mac: spec.mac, log: ctx.log });
 	} catch (e) {
 		if (!spec.optional) throw e;
 		ctx.log(`[host] network left out: ${(e as Error)?.message ?? e}`);
 		return undefined;
+	}
+}
+
+export async function startIroh(
+	loader: IrohLoader | undefined,
+	spec: IrohSpec,
+	onEvent: ((e: IrohEvent) => void) | undefined,
+	log: (msg: string) => void,
+): Promise<IrohTransport> {
+	if (!loader) throw new BootError("support", "net.iroh: no irohLoader was supplied to createKernel");
+	try {
+		return await loader(spec, { onEvent, log });
+	} catch (e) {
+		throw e instanceof BootError ? e : new BootError("boot", `net.iroh: ${(e as Error)?.message ?? e}`, { cause: e });
 	}
 }
 

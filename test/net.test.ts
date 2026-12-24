@@ -13,6 +13,7 @@ import { NetStack, UDP_IDLE_MS, ip4, ip4str, offlineBackend, type NetBackend, ty
 import { fold, sum16 } from "../js/core/net-checksum.ts";
 import { RemoteTunnel } from "../js/core/net-tunnel.ts";
 import { wispBackend } from "../js/core/net-wisp.ts";
+import { DUMBPIPE_ALPN, DUMBPIPE_HANDSHAKE, IROH_HTTP_PROXY_ALPN, IrohHostBridge, buildHttpConnectRequest, createIrohOverlayBackend, type IrohStreamHandle, type IrohTransport } from "../js/core/net-iroh.ts";
 import { fetchRoutes } from "../js/core/net-fetch.ts";
 import { buildNet, coreDevices } from "../js/core/devices.ts";
 import { directBackend } from "../js/node/net.ts";
@@ -1383,4 +1384,223 @@ test("exit node: a RemoteTunnel claims 0.0.0.0/0, routes it only while the exit 
 	rt.configure({ ...base, claims: ["100.64.0.0/10"], routes: ["100.64.0.7/32"] });
 	assert.equal(rt.routesIPv4(ip4("93.184.215.14")), false);
 	assert.equal(rt.exitDNS, null);
+});
+
+test("iroh overlay routes <alias>.iroh via dumbpipe/custom ALPN, blocks unknown *.iroh, isolates 203.0.113.0/24, and supports iroh-http-proxy/1 CONNECT", async () => {
+	// 1. buildHttpConnectRequest rejects CR/LF injection, authority smuggling, SSRF, & invalid ports
+	assert.equal(
+		new TextDecoder().decode(buildHttpConnectRequest("example.com", 443)),
+		"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
+	);
+	assert.throws(() => buildHttpConnectRequest("evil.com\r\nX-Inject: 1", 443));
+	assert.throws(() => buildHttpConnectRequest("[127.0.0.1]:6379", 443));
+	assert.throws(() => buildHttpConnectRequest("[::1]", 443));
+	assert.throws(() => buildHttpConnectRequest("localhost", 443));
+	assert.throws(() => buildHttpConnectRequest("127.0.0.1", 5432));
+	assert.throws(() => buildHttpConnectRequest("169.254.169.254", 80));
+	assert.throws(() => buildHttpConnectRequest("198.18.0.1", 443));
+	assert.throws(() => buildHttpConnectRequest("example.com", 0));
+	assert.throws(() => buildHttpConnectRequest("example.com", 70000));
+
+	// 2. Fake IrohTransport capturing dialed targets/ALPNs/handshakes & echoing / answering HTTP CONNECT
+	const opened: Array<{ target: string; alpn: string; handshake?: Uint8Array; written: Uint8Array[] }> = [];
+	const transport: IrohTransport = {
+		endpointId: "abc123endpoint",
+		relayURL: "https://use1-1.relay.n0.iroh.link/",
+		async openStream(opts) {
+			const rec = { ...opts, written: [] as Uint8Array[] };
+			opened.push(rec);
+			const rxQueue: Array<Uint8Array | null> = [];
+			let wake: (() => void) | null = null;
+			const pushRx = (chunk: Uint8Array | null) => {
+				rxQueue.push(chunk);
+				if (wake) { const w = wake; wake = null; w(); }
+			};
+			let connectDone = opts.alpn !== IROH_HTTP_PROXY_ALPN;
+			const stream: IrohStreamHandle = {
+				async write(data) {
+					rec.written.push(data.slice());
+					if (!connectDone) {
+						const txt = new TextDecoder().decode(data);
+						if (txt.includes("denied.test")) {
+							pushRx(new TextEncoder().encode("HTTP/1.1 403 Forbidden\r\n\r\n"));
+							pushRx(null);
+						} else {
+							connectDone = true;
+							// Include leftover payload right after \r\n\r\n to test framing!
+							pushRx(new TextEncoder().encode("HTTP/1.1 200 Connection Established\r\n\r\nWELCOME"));
+						}
+						return;
+					}
+					pushRx(data.slice());
+				},
+				async finish() { pushRx(null); },
+				async read() {
+					while (rxQueue.length === 0) await new Promise<void>((r) => { wake = r; });
+					const next = rxQueue.shift()!;
+					return next === null ? undefined : next;
+				},
+				abort() { pushRx(null); },
+			};
+			return stream;
+		},
+		async close() {},
+	};
+
+	const innerLookups: string[] = [];
+	const inner: NetBackend = {
+		connect: (_addr, ev) => {
+			queueMicrotask(() => ev.onClose(new Error("inner-called")));
+			return { write() {}, end() {}, destroy() {}, pause() {}, resume() {}, buffered: 0 };
+		},
+		lookup: async (name) => {
+			innerLookups.push(name);
+			return ["93.184.216.34"];
+		},
+	};
+
+	let overlay!: ReturnType<typeof createIrohOverlayBackend>;
+	const bridge = new IrohHostBridge(transport, (m) => overlay.handleMessage(m));
+	overlay = createIrohOverlayBackend(
+		inner,
+		{
+			services: [
+				{ alias: "db", ticket: "endpoint_db_ticket", protocol: "dumbpipe" },
+				{ alias: "rawsvc", ticket: "endpoint_raw_ticket", protocol: "raw", alpn: "custom/v1" },
+			],
+		},
+		(m) => bridge.receive(m),
+	);
+
+	// 203.0.113.0/24 is in NetStack.ownRange() so Tailscale never hijacks .iroh services
+	const stack = new NetStack({ backend: overlay });
+	assert.equal(stack.ownRange(ip4("203.0.113.1")), true);
+	assert.equal(stack.ownRange(ip4("203.0.113.254")), true);
+
+	// Named .iroh lookups resolve to 203.0.113.x; unknown *.iroh fails ENOTFOUND without leaking to inner
+	assert.deepEqual(await overlay.lookup("db.iroh"), ["203.0.113.1"]);
+	assert.deepEqual(await overlay.lookup("RAWSVC.IROH."), ["203.0.113.2"]);
+	await assert.rejects(() => overlay.lookup("missing.iroh"), (e: { code?: string }) => e.code === "ENOTFOUND");
+	assert.deepEqual(innerLookups, []);
+	assert.deepEqual(await overlay.lookup("example.com"), ["93.184.216.34"]);
+	assert.deepEqual(innerLookups, ["example.com"]);
+
+	// Dial dumbpipe service -> verifies DUMBPIPEV0 + 5-byte "hello" handshake + bidirectional echo
+	const dbChunks: Uint8Array[] = [];
+	let dbConnected = false, dbEnded = false, dbClosed = false;
+	const dbConn = overlay.connect({ host: "203.0.113.1", port: 5432 }, {
+		onConnect() { dbConnected = true; },
+		onData(d) { dbChunks.push(d); },
+		onEnd() { dbEnded = true; },
+		onDrain() {},
+		onClose() { dbClosed = true; },
+	});
+	await until(() => dbConnected);
+	assert.equal(opened[0]!.target, "endpoint_db_ticket");
+	assert.equal(opened[0]!.alpn, DUMBPIPE_ALPN);
+	assert.deepEqual(opened[0]!.handshake, DUMBPIPE_HANDSHAKE);
+	dbConn.write(new TextEncoder().encode("SELECT 1"));
+	dbConn.end();
+	await until(() => dbClosed);
+	assert.equal(dbEnded, true);
+	assert.equal(new TextDecoder().decode(Buffer.concat(dbChunks)), "SELECT 1");
+
+	// Dial raw custom ALPN service -> no handshake
+	let rawConnected = false;
+	const rawConn = overlay.connect({ host: "203.0.113.2", port: 9000 }, {
+		onConnect() { rawConnected = true; },
+		onData() {},
+		onEnd() {},
+		onDrain() {},
+		onClose() {},
+	});
+	await until(() => rawConnected);
+	assert.equal(opened[1]!.alpn, "custom/v1");
+	assert.equal(opened[1]!.handshake, undefined);
+	rawConn.destroy();
+
+	// Exit proxy mode (iroh-http-proxy/1): allocates 198.18.x.x, sends CONNECT, preserves leftover payload, persists state
+	let exitOverlay!: ReturnType<typeof createIrohOverlayBackend>;
+	const exitBridge = new IrohHostBridge(transport, (m) => exitOverlay.handleMessage(m));
+	exitOverlay = createIrohOverlayBackend(
+		offlineBackend(),
+		{ exitProxyTicket: "endpoint_exit_ticket" },
+		(m) => exitBridge.receive(m),
+	);
+	const [fakeIp] = await exitOverlay.lookup("example.com");
+	assert.ok(fakeIp!.startsWith("198.18."), `Expected 198.18.x.x fake IP, got ${fakeIp}`);
+	const saved = exitOverlay.saveState?.();
+	assert.ok(saved && typeof saved.irohFakeHosts === "object");
+
+	const exitChunks: Uint8Array[] = [];
+	let exitConnected = false, exitClosed = false;
+	const exitConn = exitOverlay.connect({ host: fakeIp!, port: 443 }, {
+		onConnect() { exitConnected = true; },
+		onData(d) { exitChunks.push(d); },
+		onEnd() {},
+		onDrain() {},
+		onClose() { exitClosed = true; },
+	});
+	await until(() => exitConnected && exitChunks.length >= 1);
+	assert.equal(opened[2]!.alpn, IROH_HTTP_PROXY_ALPN);
+	assert.equal(new TextDecoder().decode(exitChunks[0]), "WELCOME");
+	exitConn.write(new TextEncoder().encode("PING"));
+	exitConn.end();
+	await until(() => exitClosed);
+	assert.equal(new TextDecoder().decode(Buffer.concat(exitChunks)), "WELCOMEPING");
+
+	// 403 rejection closes cleanly with error
+	const [deniedIp] = await exitOverlay.lookup("denied.test");
+	let deniedErr: Error | null = null;
+	exitOverlay.connect({ host: deniedIp!, port: 443 }, {
+		onConnect() { assert.fail("403 must not fire onConnect"); },
+		onData() {},
+		onEnd() {},
+		onDrain() {},
+		onClose(err) { deniedErr = err; },
+	});
+	await until(() => deniedErr !== null);
+	assert.match(deniedErr!.message, /403/);
+
+	// Coexistence with Tailscale exitNode: *.iroh resolves locally without leaking to exitDNS,
+	// and TCP SYN from 100.64.0.5 to 203.0.113.1 gets SYN-ACK addressed back to 100.64.0.5.
+	const tunPackets: Uint8Array[] = [];
+	const exitRt = new RemoteTunnel(
+		(p) => tunPackets.push(...p),
+		{
+			ipv4: "100.64.0.5",
+			claims: ["100.64.0.0/10", "0.0.0.0/0"],
+			routes: ["100.64.0.7/32", "0.0.0.0/0"],
+			names: {},
+			suffixes: ["ts.test"],
+			known: true,
+			guest: "100.64.0.5",
+			mtu: 1280,
+			exitDNS: [{ ip: ip4("1.1.1.1"), port: 53 }],
+		},
+	);
+	const coexOut: ReturnType<typeof parse>[] = [];
+	const coexStack = new NetStack({ backend: overlay, tunnel: exitRt });
+	coexStack.output = (f) => coexOut.push(parse(f));
+	// DNS query for db.iroh MUST resolve locally to 203.0.113.1 and emit ZERO packets to Tailscale exitDNS
+	const dnsQ = Buffer.from([
+		0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x02, 0x64, 0x62, 0x04, 0x69, 0x72, 0x6f, 0x68, 0x00, 0x00, 0x01, 0x00, 0x01,
+	]);
+	coexStack.send(udp(3333, ip4("10.0.2.3"), 53, dnsQ));
+	await until(() => coexOut.some((o) => o.sport === 53));
+	assert.equal(tunPackets.length, 0, "*.iroh DNS must never leak to Tailscale exitDNS");
+	const dnsResp = coexOut.find((o) => o.sport === 53)!;
+	assert.equal(ip4str(dnsResp.dv.getUint32(dnsResp.f.length - 4)), "203.0.113.1");
+
+	// TCP SYN from guest's Tailscale IP 100.64.0.5 -> 203.0.113.1 must receive SYN-ACK addressed to 100.64.0.5
+	const synFrame = tcp(41234, ip4("203.0.113.1"), 5432, 100, 0, 2);
+	new DataView(synFrame.buffer, synFrame.byteOffset).setUint32(26, ip4("100.64.0.5"));
+	coexStack.send(synFrame);
+	await until(() => coexOut.some((o) => o.proto === 6 && o.dport === 41234));
+	const synAck = coexOut.find((o) => o.proto === 6 && o.dport === 41234)!;
+	assert.equal(ip4str(synAck.dst!), "100.64.0.5");
+
+	await bridge.close();
+	await exitBridge.close();
 });

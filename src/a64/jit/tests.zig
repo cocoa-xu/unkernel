@@ -4215,3 +4215,172 @@ test "a64 jit: inline FCMP/FCCMP NaN compares match the interpreter and hand bac
     }
     if (jc.enabled) try t.expect(inline_nan > 1000);
 }
+
+fn findDecodedBlock(cpu: *const kwemu.Cpu, pc: u64) ?u32 {
+    const set = cpu.blockSet(pc);
+    const bs = cpu.blocks();
+    for (bs[set..][0..kwemu.block_ways], set..) |*blk, i| {
+        if (blk.pc == pc) return @intCast(i);
+    }
+    return null;
+}
+
+test "a64 jit: allocSlot prefers free slots before clock eviction and tracks live across grow" {
+    if (!jc.enabled or forced_growth) return error.SkipZigTest;
+
+    var m = try growingMachine(2 << 20);
+    defer m.deinit();
+
+    // Three code pages hold 3 * 512 = 1536 distinct 2-instruction blocks
+    // (movz x0, #k; svc #0), with zero block-table collisions in 0x10000..0x12fff.
+    var page_words: [1024]u32 = undefined;
+    for (0..3) |p| {
+        for (0..512) |j| {
+            const k: u32 = @intCast(p * 512 + j);
+            page_words[2 * j] = 0xd280_0000 | (k << 5); // movz x0, #k
+            page_words[2 * j + 1] = svc;
+        }
+        m.code(0x10000 + @as(u64, p) * 0x1000, &page_words);
+    }
+
+    const st = &m.cpu.priv.jit;
+    st.region_max = 1; // 1 block per pool slot
+    const entries = jc.pool(m.cpu);
+    const npool: usize = entries.len;
+    try t.expectEqual(@as(usize, jc.npool_default), npool);
+
+    // Phase 1: fill the entire initial npool (1024-slot) pool cleanly.
+    for (0..npool) |k| {
+        m.regs.pc = 0x10000 + @as(u64, k) * 8;
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(10));
+        try t.expectEqual(@as(u64, k), m.regs.x[0]);
+    }
+    try t.expectEqual(@as(u32, @intCast(npool)), st.live);
+    try t.expectEqual(@as(u64, 0), st.evictions);
+    try t.expectEqual(@as(u64, 0), st.frees);
+
+    // Phase 2: free slots both earlier (2, 100) and later (500, 1020) than
+    // st.hand (200) via .ring (evict) and .other (drop), clear ref_bit on
+    // occupied slots (including slot 200 right at st.hand), and preserve
+    // ref_bit on slot 300 to verify the free scan does not disturb it.
+    const bs = m.cpu.blocks();
+    jc.evict(m.cpu, &bs[entries[2].owner - 1]);
+    jc.drop(m.cpu, &bs[entries[100].owner - 1]);
+    jc.evict(m.cpu, &bs[entries[500].owner - 1]);
+    jc.drop(m.cpu, &bs[entries[1020].owner - 1]);
+    try t.expectEqual(@as(u32, @intCast(npool - 4)), st.live);
+    try t.expectEqual(@as(u64, 4), st.frees);
+    try t.expectEqual(@as(u64, 0), st.evictions);
+
+    for (0..npool) |s| {
+        if (entries[s].owner != 0) bs[entries[s].owner - 1].jx.st &= ~jc.ref_bit;
+    }
+    const blk300 = &bs[entries[300].owner - 1];
+    blk300.jx.st |= jc.ref_bit;
+    st.hand = 200;
+
+    const expected_slots = [_]usize{ 500, 1020, 2, 100 };
+    for (expected_slots, 0..) |want_slot, idx| {
+        const k: usize = npool + idx;
+        const pc = 0x10000 + @as(u64, k) * 8;
+        m.regs.pc = pc;
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(10));
+        try t.expectEqual(@as(u64, k), m.regs.x[0]);
+        const bidx = findDecodedBlock(m.cpu, pc) orelse return error.TestUnexpectedResult;
+        try t.expectEqual(@as(u32, bidx + 1), entries[want_slot].owner);
+        try t.expectEqual(@as(u64, 0), st.evictions);
+    }
+    try t.expectEqual(@as(u64, 0), st.evictions);
+    try t.expectEqual(@as(u64, 4), st.frees);
+    try t.expectEqual(@as(u32, @intCast(npool)), st.live);
+    // Slot 300 was scanned past while finding free slots; its ref_bit must remain intact.
+    try t.expect(blk300.jx.st & jc.ref_bit != 0);
+    try t.expectEqual(@as(u32, 300 + 1), jc.slotOf(blk300));
+
+    // Phase 3a: with all npool slots genuinely full, clock eviction gives a
+    // referenced slot at st.hand a second chance and evicts the next unreferenced slot.
+    for (0..npool) |s| {
+        bs[entries[s].owner - 1].jx.st &= ~jc.ref_bit;
+    }
+    const h0: usize = st.hand;
+    const h1: usize = (h0 + 1) % npool;
+    const blk_h0 = &bs[entries[h0].owner - 1];
+    const blk_h1 = &bs[entries[h1].owner - 1];
+    m.regs.pc = blk_h0.pc;
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(10));
+    try t.expect(blk_h0.jx.st & jc.ref_bit != 0);
+
+    const k_evict1: usize = npool + 4;
+    const pc_evict1 = 0x10000 + @as(u64, k_evict1) * 8;
+    m.regs.pc = pc_evict1;
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(10));
+    try t.expectEqual(@as(u64, k_evict1), m.regs.x[0]);
+    try t.expectEqual(@as(u64, 1), st.evictions);
+    try t.expectEqual(@as(u64, 5), st.frees);
+    try t.expectEqual(@as(u32, @intCast(npool)), st.live);
+    try t.expectEqual(@as(u32, @intCast(h0 + 1)), jc.slotOf(blk_h0));
+    try t.expectEqual(@as(u32, 0), blk_h0.jx.st & jc.ref_bit);
+    try t.expectEqual(@as(u32, 0), jc.slotOf(blk_h1));
+    const bidx_evict1 = findDecodedBlock(m.cpu, pc_evict1) orelse return error.TestUnexpectedResult;
+    try t.expectEqual(@as(u32, bidx_evict1 + 1), entries[h1].owner);
+
+    // Phase 3b: when every slot is referenced, the clock sweeps all npool
+    // slots (clearing their ref_bits) and evicts st.hand on the second pass.
+    for (0..npool) |s| {
+        bs[entries[s].owner - 1].jx.st |= jc.ref_bit;
+    }
+    const h_wrap: usize = st.hand;
+    const blk_wrap = &bs[entries[h_wrap].owner - 1];
+    const k_evict2: usize = npool + 5;
+    const pc_evict2 = 0x10000 + @as(u64, k_evict2) * 8;
+    m.regs.pc = pc_evict2;
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(10));
+    try t.expectEqual(@as(u64, k_evict2), m.regs.x[0]);
+    try t.expectEqual(@as(u64, 2), st.evictions);
+    try t.expectEqual(@as(u64, 6), st.frees);
+    try t.expectEqual(@as(u32, @intCast(npool)), st.live);
+    try t.expectEqual(@as(u32, @intCast((h_wrap + 1) % npool)), st.hand);
+    try t.expectEqual(@as(u32, 0), jc.slotOf(blk_wrap));
+    const bidx_evict2 = findDecodedBlock(m.cpu, pc_evict2) orelse return error.TestUnexpectedResult;
+    try t.expectEqual(@as(u32, bidx_evict2 + 1), entries[h_wrap].owner);
+    for (0..npool) |s| {
+        const b_ref = bs[entries[s].owner - 1].jx.st & jc.ref_bit;
+        if (s == h_wrap) try t.expect(b_ref != 0) else try t.expectEqual(@as(u32, 0), b_ref);
+    }
+
+    // Phase 4: releaseAll (via resetCache) drops every slot and zeroes st.live.
+    m.cpu.resetCache();
+    try t.expectEqual(@as(u32, 0), st.live);
+    for (entries) |e| try t.expectEqual(@as(u32, 0), e.owner);
+
+    // Phase 5: forgetHost zeroes st.live and clears pool owners without
+    // calling kw_host_jit_free (use synthetic state so the test host's own
+    // slot table stays clean for Phase 6).
+    entries[0].owner = 1;
+    st.live = 1;
+    jc.forgetHost(m.cpu);
+    try t.expectEqual(@as(u32, 0), st.live);
+    try t.expectEqual(@as(u32, 0), entries[0].owner);
+    m.cpu.resetCache();
+
+    // Phase 6: grow() expands npool to npool_max, keeps st.live == 0, and
+    // allocSlot tracks live counts across the grown pool without evictions.
+    for (0..16) |k| {
+        m.regs.pc = 0x10000 + @as(u64, k) * 8;
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(10));
+    }
+    try t.expectEqual(@as(u32, 16), st.live);
+    m.cpu.grow();
+    try t.expectEqual(@as(u32, 0), st.live);
+    const grown_entries = jc.pool(m.cpu);
+    try t.expectEqual(@as(usize, jc.npool_max), grown_entries.len);
+    const ev_before = st.evictions;
+    for (0..1200) |k| {
+        m.regs.pc = 0x10000 + @as(u64, k) * 8;
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(10));
+    }
+    try t.expectEqual(@as(u32, 1200), st.live);
+    try t.expectEqual(ev_before, st.evictions);
+    m.cpu.resetCache();
+    try t.expectEqual(@as(u32, 0), st.live);
+}

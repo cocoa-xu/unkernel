@@ -321,7 +321,7 @@ pub const never: u32 = 0;
 /// the region in pool entry `st & slot_mask`; `ref_bit` is the clock's
 /// referenced bit.
 pub const compiled: u32 = 1 << 31;
-const ref_bit: u32 = 1 << 30;
+pub const ref_bit: u32 = 1 << 30;
 const member_shift = 16;
 const slot_mask: u32 = (1 << member_shift) - 1;
 
@@ -371,6 +371,8 @@ pub const State = if (enabled) extern struct {
     chain: bool,
     /// Sets written into `xfer` since the last `clearXfer`.
     xfer_log: [xfer_log_cap]u16,
+    /// Occupied pool entries (`owner != 0`).
+    live: u32,
     /// 2-way MRU transfer cache for chained exits (keyed by target pc).
     xfer: [xfer_sets][xfer_ways]Xfer,
     /// 1024-bit VPN Bloom filter of pages present in `xfer` (lets `flushRange`
@@ -604,6 +606,7 @@ pub fn forgetHost(cpu: *Cpu) void {
         e.owner = 0;
         for (0..max_members) |j| e.members[j] = 0;
     }
+    st.live = 0;
     // No block may name a slot any more: re-decoding one would free it.
     const bs: []volatile Block = cpu.blocks();
     for (bs) |*b| {
@@ -667,6 +670,7 @@ inline fn dropXfer(cpu: *Cpu, pc: u64) void {
 /// Called by kw_cpu_init after the block has been zeroed.
 pub fn init(cpu: *Cpu) void {
     const st = &cpu.priv.jit;
+    st.live = 0;
     askHost(cpu);
     st.xfer_log_n = xfer_log_cap + 1;
     clearXfer(cpu);
@@ -701,6 +705,7 @@ pub fn init(cpu: *Cpu) void {
 /// The pool has more entries than it had (kwemu.zig `Cpu.grow`, which has
 /// freed every slot and zeroed the entries).
 pub fn poolResized(cpu: *Cpu) void {
+    std.debug.assert(cpu.priv.jit.live == 0);
     cpu.priv.jit.hand = 0;
     stubRange(cpu);
 }
@@ -784,8 +789,11 @@ const Why = enum(u8) { grow, exit_grow, clock, ring, other };
 /// Give pool entry `i` back to the host and detach it from its blocks.
 fn freeSlot(cpu: *Cpu, i: usize, why: Why) void {
     const st = &cpu.priv.jit;
+    const entries = pool(cpu);
+    std.debug.assert(entries[i].owner != 0);
+    std.debug.assert(st.live > 0);
     jx(cpu, Jx.free_why + @intFromEnum(why), 1);
-    for (&pool(cpu)[i].members) |*m| {
+    for (&entries[i].members) |*m| {
         if (m.* == 0) continue;
         const b = &cpu.blocks()[m.* - 1];
         if (slotOf(b) == i + 1) {
@@ -795,7 +803,8 @@ fn freeSlot(cpu: *Cpu, i: usize, why: Why) void {
         }
         m.* = 0;
     }
-    pool(cpu)[i].owner = 0;
+    entries[i].owner = 0;
+    st.live -= 1;
     kw_host_jit_free(tableSlot(i));
     st.frees += 1;
 }
@@ -834,6 +843,7 @@ pub fn releaseAll(cpu: *Cpu) void {
     for (pool(cpu), 0..) |e, i| {
         if (e.owner != 0) freeSlot(cpu, i, .other);
     }
+    std.debug.assert(cpu.priv.jit.live == 0);
 }
 
 /// Clock: whether a live member of pool entry i was entered from `run`
@@ -854,13 +864,27 @@ fn referenced(cpu: *Cpu, i: usize) bool {
 /// A free pool entry, evicting one (clock, second chance) if none is free.
 fn allocSlot(cpu: *Cpu) usize {
     const st = &cpu.priv.jit;
+    const entries = pool(cpu);
+    const npool = entries.len;
+    if (st.live < npool) {
+        // At least one slot is free: find one without disturbing any
+        // occupied slot's ref_bit or evicting prematurely.
+        var i: usize = st.hand;
+        for (0..npool) |_| {
+            if (entries[i].owner == 0) {
+                st.hand = @intCast((i + 1) % npool);
+                return i;
+            }
+            i = (i + 1) % npool;
+        }
+        unreachable;
+    }
     var tries: usize = 0;
     while (true) : (tries += 1) {
-        const i = st.hand;
-        st.hand = (i + 1) % cpu.priv.lay.npool;
-        const o = pool(cpu)[i].owner;
-        if (o == 0) return i;
-        if (referenced(cpu, i) and tries < 2 * cpu.priv.lay.npool) continue; // second chance
+        const i: usize = st.hand;
+        st.hand = @intCast((i + 1) % npool);
+        std.debug.assert(entries[i].owner != 0);
+        if (referenced(cpu, i) and tries < 2 * npool) continue; // second chance
         freeSlot(cpu, i, .clock);
         st.evictions += 1;
         return i;
@@ -2734,7 +2758,10 @@ pub fn Jit(comptime I: type) type {
                 st.exit_grows += 1;
             }
             costShift(st, r);
+            std.debug.assert(pool(cpu)[i].owner == 0);
+            std.debug.assert(st.live < cpu.priv.lay.npool);
             pool(cpu)[i].owner = rg.idx[0] + 1;
+            st.live += 1;
             pool(cpu)[i].fp_level = st.fp_emit_level;
             pool(cpu)[i].fp_miss = 0;
             pool(cpu)[i].span_miss = 0;

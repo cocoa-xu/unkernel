@@ -114,6 +114,8 @@ pub const code_done_side = code_done + 1;
 pub const code_done_stop = code_done + 2;
 pub const code_syscall = code_done + 3;
 pub const code_retry = code_done + 4;
+/// Internal to enter when chainOut has charged the next block and set cur_slot.
+const code_chain = code_done + 5;
 pub const code_side = 128;
 
 pub const cap_available: u32 = 1;
@@ -149,7 +151,7 @@ pub const cap_tail: u32 = 128;
 pub const cap_v2: u32 = 256;
 /// Transfers between modules stay in compiled code (`Emit.chainOut`): a
 /// module that leaves towards a compiled block enters that block's module
-/// itself, as `run` would (needs cap_tail and cap_table).
+/// itself, as `run` would (needs cap_table, and either cap_tail or v1).
 pub const cap_chain: u32 = 512;
 /// The engine compiles both WebAssembly wide multiply instructions.
 pub const cap_wide_mul: u32 = 1024;
@@ -575,7 +577,10 @@ fn stubRange(cpu: *Cpu) void {
     var hi: u32 = 0;
     for (0..cpu.priv.lay.npool) |i| hi = @max(hi, tableSlot(i));
     const fits = hi <= std.math.maxInt(u16);
-    st.chain = fits and st.caps & cap_available != 0 and st.caps & cap_chain != 0 and st.caps & cap_tail != 0 and st.caps & cap_table != 0;
+    // Only tail calls use the 16-bit table index. The v1 loop indexes stubs directly.
+    const required = cap_available | cap_chain | cap_table;
+    const can_transfer = if (st.caps & cap_tail != 0) fits else st.caps & cap_v2 == 0;
+    st.chain = st.caps & required == required and can_transfer;
 }
 
 /// kw_host_jit_compile's result r > 0: the host's compiles are costly, the
@@ -921,8 +926,9 @@ pub noinline fn enter(cpu: *Cpu, b: *Block, x: [*]u64, jl: u64) u64 {
     const st = &cpu.priv.jit;
     const tidx: u64 = tableSlot(slot);
     const boff: u64 = @intFromPtr(b) - @intFromPtr(cpu);
-    if (tidx < (1 << 16) and boff < (1 << 24) and b.ninsn < 256) {
-        const info = boff | (@as(u64, b.ninsn) << 24) | (@as(u64, slot) << 32) | (tidx << 48);
+    const tail_ok = st.caps & cap_tail != 0;
+    if ((!tail_ok or tidx < (1 << 16)) and boff < (1 << 24) and b.ninsn < 256) {
+        const info = boff | (@as(u64, b.ninsn) << 24) | (@as(u64, slot) << 32) | ((tidx & 0xffff) << 48);
         const xs = xferSet(b.pc);
         const set = &st.xfer[xs];
         if (set[0].pc == b.pc) {
@@ -943,9 +949,16 @@ pub noinline fn enter(cpu: *Cpu, b: *Block, x: [*]u64, jl: u64) u64 {
     }
     st.entries += 1;
     st.cur = @intFromPtr(b);
-    st.cur_slot = slot;
+    var cur_slot = slot;
+    st.cur_slot = cur_slot;
     const irqp: u64 = if (cpu.irq_pending) |p| @intFromPtr(p) else @intFromPtr(&st.zero);
-    return stubs[slot](@intFromPtr(x), @intFromPtr(cpu), irqp, jl);
+    var budget = jl;
+    while (true) {
+        const result = stubs[cur_slot](@intFromPtr(x), @intFromPtr(cpu), irqp, budget);
+        if (result & 0xff != code_chain) return result;
+        cur_slot = st.cur_slot;
+        budget = result >> 8;
+    }
 }
 
 /// Pool entry of the module whose code returned from `enter` (the entered
@@ -1683,7 +1696,7 @@ pub fn Jit(comptime I: type) type {
             /// 1 + m, and a branch to another member stores the running
             /// member's registers and calls that function.
             v2: bool = false,
-            /// v2: tail calls (cap_tail).
+            /// Tail calls between modules and between v2 members (cap_tail).
             tail: bool = false,
             /// cap_chain usable (State.chain): `chainOut` at every exit.
             chain: bool = false,
@@ -1707,6 +1720,7 @@ pub fn Jit(comptime I: type) type {
                     .simd = st.caps & cap_simd != 0,
                     .wide_mul = st.caps & cap_wide_mul != 0,
                     .rg = region,
+                    .tail = st.caps & cap_tail != 0,
                     .chain = st.chain,
                 };
             }
@@ -2485,6 +2499,23 @@ pub fn Jit(comptime I: type) type {
                 e.op(W.i64_and);
                 e.mem(W.i64_store32, 2, jit_off + @offsetOf(State, "cur_slot"));
                 e.statCx(Cx.chained);
+                if (e.tail) {
+                    e.tailCallSlot(lt);
+                } else {
+                    // Unwind to enter before the next call so chains use constant stack.
+                    e.get(l_jl);
+                    e.k64(8);
+                    e.op(W.i64_shl);
+                    e.k64(code_chain);
+                    e.op(W.i64_or);
+                    e.op(W.@"return");
+                }
+                e.close(); // leave
+                e.statCx(Cx.chain_left);
+                e.close(); // if done
+            }
+
+            fn tailCallSlot(e: *Emit, lt: u32) void {
                 e.get(l_x);
                 e.get(l_cpu);
                 e.get(l_irq);
@@ -2496,9 +2527,6 @@ pub fn Jit(comptime I: type) type {
                 e.op(0x13); // return_call_indirect
                 e.uleb(0); // type 0
                 e.uleb(0); // table 0
-                e.close(); // leave
-                e.statCx(Cx.chain_left);
-                e.close(); // if done
             }
 
             /// -Dkwemu-stats: count JitStats.hb[Cx.base + i] (`Cx`).
@@ -3204,7 +3232,6 @@ pub fn Jit(comptime I: type) type {
             const e = newEmit(cpu, rg);
             if (@hasDecl(I, "beginModule")) I.beginModule(e, cpu, rg.block(0), rg);
             e.v2 = true;
-            e.tail = cpu.priv.jit.caps & cap_tail != 0;
 
             e.ops(&.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
             // type 0: (i64 i64 i64 i64) -> i64: f, the clusters, env.table's kwemu functions

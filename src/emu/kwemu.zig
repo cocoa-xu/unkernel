@@ -24,7 +24,7 @@ const c = @import("kw_h"); // include/kw_emu.h via translate-c
 
 pub const abi_version: u32 = 9;
 /// The smallest size of `struct kw_cpu`, and the largest (`Layout`).
-pub const cpu_size: usize = 9 << 20;
+pub const cpu_size: usize = 11 << 20;
 pub const cpu_size_max: usize = 24 << 20;
 
 pub const Event = extern struct {
@@ -154,7 +154,10 @@ const nsets_default: u32 = 8192;
 /// compiled (`tenure`). A full nursery is reset without touching compiled
 /// code (`resetNursery`); the tenured part is a ring whose oldest blocks
 /// make room (their code is dropped).
-const nops_default = 448 * 1024 - dtlb_extra_ops - xfer_extra_ops - fp_extra_ops - iv_extra_ops - pool_extra_ops - xtlb_extra_ops - members_extra_ops;
+const nops_default = 576 * 1024 - dtlb_extra_ops - xfer_extra_ops - fp_extra_ops - iv_extra_ops - pool_extra_ops - xtlb_extra_ops - members_extra_ops - npool_extra_ops;
+/// Ops given up for pool entries beyond the original 1024 (excluding the per-entry
+/// increments already accounted for in `members_extra_ops` and `pool_extra_ops`).
+const npool_extra_ops = if (jc.enabled) (jc.npool_default - 1024) * (@sizeOf(jc.PoolEntry) - jc.max_members * 2 - 24) / @sizeOf(Slot) else 0;
 /// Ops given up for the exec TLB beyond 256 sets and its fill log (48.3
 /// KiB: 3K ops), so that KW_CPU_SIZE stays. The nursery shrinks by as much.
 const xtlb_extra_ops = (2 * (tlb_n - 256) * @sizeOf(XTlb) + @sizeOf(XLog) + @sizeOf(Slot) - 1) / @sizeOf(Slot);
@@ -180,10 +183,10 @@ const dtlb_extra_ops = blk: {
     const extra: usize = 2 * (dtlb_n - 1024) * @sizeOf(Tlb) + @sizeOf(DLog) + @sizeOf(WRmap);
     break :blk (extra + 16 * 1024 - 1) / (16 * 1024) * 1024;
 };
-/// The tenured ring's size in ops (the nursery has the rest, 275K): it holds
-/// the compiled set of one run of a Bun-based program, and a smaller
-/// nursery made npm slower (a64/performance.md, Tenured ring).
-pub const ten_default = 128 * 1024;
+/// The tenured ring's size in ops (the nursery has the rest, ~273K): sized so
+/// large runtimes keep their compiled working set without initial ring thrashing
+/// while preserving the nursery size.
+pub const ten_default = 256 * 1024;
 /// Tenured ops are numbered on from Priv.nursery for good (Block.op; the
 /// ring position is that number modulo the ring's size, `opIndex`), so a
 /// number names one copy and a module's member check (jitcore.zig,
@@ -451,15 +454,15 @@ pub const Layout = extern struct {
 
     pub const blocks: usize = @sizeOf(Cpu);
 
-    /// The tenured ring is the largest power of two of ops within a third
-    /// of the size, and the JIT's pool grows with it (128 ops per entry).
-    /// The block table doubles once, at 16 MiB. What is left goes to the
-    /// nursery. The exec TLB keeps its size (.agents/a64/performance.md,
-    /// Exec TLB).
+    /// The tenured ring starts at 256K ops (2048 pool entries, 128 ops per
+    /// entry) in 11 MiB and doubles to 512K (4096 entries) from 16 MiB up.
+    /// The block table doubles once to 64K blocks from 18 MiB up so the
+    /// nursery never shrinks below the 11 MiB default at any size in 11..24 MiB.
+    /// What is left goes to the nursery. The exec TLB keeps its size
+    /// (.agents/a64/performance.md, Exec TLB).
     pub fn of(size: usize) Layout {
-        const log2 = std.math.log2_int;
-        const ring_shift: u5 = @intCast(log2(usize, size / 3) - log2(usize, cpu_size / 3));
-        const table_shift: u5 = @intCast(@min(1, log2(usize, size / 4) - log2(usize, cpu_size / 4)));
+        const ring_shift: u5 = if (size >= 16 << 20) 1 else 0;
+        const table_shift: u5 = if (size >= 18 << 20) 1 else 0;
         var l = grown(ring_shift, table_shift);
         // The default size keeps the op arena it always had.
         l.nops = @intCast(nops_default + (size - cpu_size - (l.ops - grown(0, 0).ops)) / @sizeOf(Slot));
@@ -1632,7 +1635,7 @@ pub fn kw_debug_cpu_of_jit_buf(buf: usize) callconv(.c) usize {
 test "a64 jit: Layout.of scales the caches with struct kw_cpu's size" {
     const t = std.testing;
     // MiB, ring ops, block-table sets.
-    for ([_][3]u32{ .{ 9, 128, 8192 }, .{ 11, 128, 8192 }, .{ 12, 256, 8192 }, .{ 16, 256, 16384 }, .{ 23, 256, 16384 }, .{ 24, 512, 16384 } }) |row| {
+    for ([_][3]u32{ .{ 11, 256, 8192 }, .{ 15, 256, 8192 }, .{ 16, 512, 8192 }, .{ 17, 512, 8192 }, .{ 18, 512, 16384 }, .{ 23, 512, 16384 }, .{ 24, 512, 16384 } }) |row| {
         const l = Layout.of(@as(usize, row[0]) << 20);
         try t.expectEqual(row[1] * 1024, l.ring);
         try t.expectEqual(row[2], l.set_mask + 1);

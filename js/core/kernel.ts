@@ -1595,12 +1595,12 @@ export class Kernel {
 			// The kernel copies the initrd into memory it allocates (top-down);
 			// refuse to boot early if that cannot leave the kernel 32 MiB beside
 			// CPU 0's kwemu state (the last kw.cache= the kernel takes; without one
-			// 9 MiB: the kernel's default is more only where far more is free).
+			// 11 MiB: the kernel's default is more only where far more is free).
 			if (initrd?.length) {
 				const kernelArgs = cmdline.split(/\s+/);
 				if (kernelArgs.includes("--")) kernelArgs.length = kernelArgs.indexOf("--");
-				const caches = kernelArgs.filter((a) => /^kw\.cache=\d+$/.test(a)).map((a) => Number(a.slice(9))).filter((mib) => mib >= 9 && mib <= 24);
-				const spare = (32 + (caches.at(-1) ?? 9)) * 1024 * 1024;
+				const caches = kernelArgs.filter((a) => /^kw\.cache=\d+$/.test(a)).map((a) => Number(a.slice(9))).filter((mib) => mib >= 11 && mib <= 24);
+				const spare = (32 + (caches.at(-1) ?? 11)) * 1024 * 1024;
 				const memSize = this.memory.buffer.byteLength;
 				const start = Math.floor((memSize - initrd.length) / 4096) * 4096;
 				// _end (Linux's linker script); a kernel linked without one exports wasm-ld's __heap_base.

@@ -4231,10 +4231,10 @@ test "a64 jit: allocSlot prefers free slots before clock eviction and tracks liv
     var m = try growingMachine(2 << 20);
     defer m.deinit();
 
-    // Three code pages hold 3 * 512 = 1536 distinct 2-instruction blocks
-    // (movz x0, #k; svc #0), with zero block-table collisions in 0x10000..0x12fff.
+    // Five code pages hold 5 * 512 = 2560 distinct 2-instruction blocks
+    // (movz x0, #k; svc #0), with zero block-table collisions in 0x10000..0x14fff.
     var page_words: [1024]u32 = undefined;
-    for (0..3) |p| {
+    for (0..5) |p| {
         for (0..512) |j| {
             const k: u32 = @intCast(p * 512 + j);
             page_words[2 * j] = 0xd280_0000 | (k << 5); // movz x0, #k
@@ -4249,7 +4249,7 @@ test "a64 jit: allocSlot prefers free slots before clock eviction and tracks liv
     const npool: usize = entries.len;
     try t.expectEqual(@as(usize, jc.npool_default), npool);
 
-    // Phase 1: fill the entire initial npool (1024-slot) pool cleanly.
+    // Phase 1: fill the entire initial npool (2048-slot) pool cleanly.
     for (0..npool) |k| {
         m.regs.pc = 0x10000 + @as(u64, k) * 8;
         try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(10));
@@ -4259,7 +4259,7 @@ test "a64 jit: allocSlot prefers free slots before clock eviction and tracks liv
     try t.expectEqual(@as(u64, 0), st.evictions);
     try t.expectEqual(@as(u64, 0), st.frees);
 
-    // Phase 2: free slots both earlier (2, 100) and later (500, 1020) than
+    // Phase 2: free slots both earlier (2, 100) and later (500, 2040) than
     // st.hand (200) via .ring (evict) and .other (drop), clear ref_bit on
     // occupied slots (including slot 200 right at st.hand), and preserve
     // ref_bit on slot 300 to verify the free scan does not disturb it.
@@ -4267,7 +4267,7 @@ test "a64 jit: allocSlot prefers free slots before clock eviction and tracks liv
     jc.evict(m.cpu, &bs[entries[2].owner - 1]);
     jc.drop(m.cpu, &bs[entries[100].owner - 1]);
     jc.evict(m.cpu, &bs[entries[500].owner - 1]);
-    jc.drop(m.cpu, &bs[entries[1020].owner - 1]);
+    jc.drop(m.cpu, &bs[entries[2040].owner - 1]);
     try t.expectEqual(@as(u32, @intCast(npool - 4)), st.live);
     try t.expectEqual(@as(u64, 4), st.frees);
     try t.expectEqual(@as(u64, 0), st.evictions);
@@ -4279,7 +4279,7 @@ test "a64 jit: allocSlot prefers free slots before clock eviction and tracks liv
     blk300.jx.st |= jc.ref_bit;
     st.hand = 200;
 
-    const expected_slots = [_]usize{ 500, 1020, 2, 100 };
+    const expected_slots = [_]usize{ 500, 2040, 2, 100 };
     for (expected_slots, 0..) |want_slot, idx| {
         const k: usize = npool + idx;
         const pc = 0x10000 + @as(u64, k) * 8;
@@ -4375,11 +4375,11 @@ test "a64 jit: allocSlot prefers free slots before clock eviction and tracks liv
     const grown_entries = jc.pool(m.cpu);
     try t.expectEqual(@as(usize, jc.npool_max), grown_entries.len);
     const ev_before = st.evictions;
-    for (0..1200) |k| {
+    for (0..2200) |k| {
         m.regs.pc = 0x10000 + @as(u64, k) * 8;
         try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(10));
     }
-    try t.expectEqual(@as(u32, 1200), st.live);
+    try t.expectEqual(@as(u32, 2200), st.live);
     try t.expectEqual(ev_before, st.evictions);
     m.cpu.resetCache();
     try t.expectEqual(@as(u32, 0), st.live);

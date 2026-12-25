@@ -204,11 +204,11 @@ export interface CreateKernelOptions {
 	aslr?: boolean;
 	/**
 	 * The most kwemu's caches of decoded and compiled guest code may
-	 * grow to, in MiB per guest CPU: a whole number from 9 to 24, which
+	 * grow to, in MiB per guest CPU: a whole number from 11 to 24, which
 	 * appends `kw.cache=` to the command line. Default: the kernel's, 24
-	 * unless the guest's memory is small for its CPUs. They start at 9,
+	 * unless the guest's memory is small for its CPUs. They start at 11,
 	 * and a CPU whose program keeps compiling code they have just dropped
-	 * (a compiler) takes the rest; 9 keeps them as they start. The memory
+	 * (a compiler) takes the rest; 11 keeps them as they start. The memory
 	 * is part of the guest's (`memoryMiB`), which uses it for files and
 	 * programs until a CPU grows; a CPU that grew also keeps more compiled
 	 * code in the host (docs/1.sdk/16.options.md, Code cache).
@@ -772,7 +772,7 @@ function swapArgs(opts: Pick<CreateKernelOptions, "zram" | "zswap">): string {
 }
 
 /** The sizes `kw.cache=` takes (the kernel's KW_CPU_SIZE and KW_CPU_SIZE_MAX, in MiB). */
-const CODE_CACHE_MIB = { min: 9, max: 24 };
+const CODE_CACHE_MIB = { min: 11, max: 24 };
 
 /** The command line's argument for CreateKernelOptions.codeCacheMiB, or "" for the kernel's default. */
 function codeCacheArg(mib: number | undefined): string {

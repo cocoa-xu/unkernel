@@ -73,7 +73,7 @@ pub const enabled = options.jit and builtin.cpu.arch == .wasm64;
 
 /// Pool entries of the default `struct kw_cpu`, and the most a larger one has
 /// (kwemu.zig `Layout`): kwemu owns that many table slots (stub functions).
-pub const npool_default: u32 = 1024;
+pub const npool_default: u32 = 2048;
 pub const npool_max = kwemu.Layout.of(kwemu.cpu_size_max).npool;
 /// 2-way set-associative transfer cache for chained inter-module exits (`chainOut`).
 pub const xfer_sets = 1024;

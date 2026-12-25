@@ -100,11 +100,11 @@ every run. --aslr turns it on (Linux's default, 2), appending kw.aslr=1 to the
 command line.
 
 --code-cache sets the most kwemu's caches of decoded and compiled guest code
-may grow to in MiB per guest CPU, from 9 to 24 (the kernel's default, unless
+may grow to in MiB per guest CPU, from 11 to 24 (the kernel's default, unless
 --mem is small for the CPUs), appending kw.cache=MiB to the command line.
-They start at 9, and a CPU that runs a compiler or another program with much
+They start at 11, and a CPU that runs a compiler or another program with much
 hot code takes the rest; the memory is part of --mem, and the guest uses it
-until then. --code-cache 9 keeps them at 9.
+until then. --code-cache 11 keeps them at 11.
 
 --kernel (or a positional path) replaces the kernel: a bundle, or a plain build
 (vendor/build/kernel/vmlinux32.wasm, or the wasm64 reference build
@@ -445,8 +445,8 @@ const sizeFlag = (name: string): boolean | number | undefined => {
 };
 const zram = sizeFlag("zram"), zswap = sizeFlag("zswap");
 const codeCacheArg = opt("code-cache");
-if (flag("code-cache") && (!/^\d+$/.test(codeCacheArg ?? "") || Number(codeCacheArg) < 9 || Number(codeCacheArg) > 24)) {
-	process.stderr.write("[host] --code-cache MiB: a whole number from 9 to 24\n");
+if (flag("code-cache") && (!/^\d+$/.test(codeCacheArg ?? "") || Number(codeCacheArg) < 11 || Number(codeCacheArg) > 24)) {
+	process.stderr.write("[host] --code-cache MiB: a whole number from 11 to 24\n");
 	process.exit(1);
 }
 if (zram && zswap) {

@@ -145,7 +145,7 @@ struct kw_event {
  * decoded and compiled code (the block table, the op arena and the JIT's
  * slots); the TLBs keep their size.
  */
-#define KW_CPU_SIZE (9 * 1024 * 1024)
+#define KW_CPU_SIZE (11 * 1024 * 1024)
 #define KW_CPU_SIZE_MAX (24 * 1024 * 1024)
 
 /*

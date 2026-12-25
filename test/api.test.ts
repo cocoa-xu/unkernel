@@ -2639,8 +2639,8 @@ console.log(stdout.trim());
 		await assert.rejects(boot(t, { restore: snap, log: () => {} }), /snapshot: the snapshot has no vsock device, but this machine is given one/);
 	});
 
-	for (const { worker, name } of MODES) test(`codeCacheMiB: each CPU's caches start at 9 MiB and may grow to the size given, which a restore keeps; other sizes are refused (${name})`, async (t) => {
-		for (const mib of [8, 25, 12.5]) await assert.rejects(boot(t, { worker, codeCacheMiB: mib, log: () => {} }), /codeCacheMiB: .* is not a whole number from 9 to 24/);
+	for (const { worker, name } of MODES) test(`codeCacheMiB: each CPU's caches start at 11 MiB and may grow to the size given, which a restore keeps; other sizes are refused (${name})`, async (t) => {
+		for (const mib of [10, 25, 12.5]) await assert.rejects(boot(t, { worker, codeCacheMiB: mib, log: () => {} }), /codeCacheMiB: .* is not a whole number from 11 to 24/);
 		const sizes = async (opts: BootOptions, set = "") => {
 			const vm = await boot(t, { worker, vsock: false, memoryMiB: 256, ...opts, log: () => {} });
 			const a = screen(vm);
@@ -2649,11 +2649,11 @@ console.log(stdout.trim());
 			await a.waitFor(/cache-\w+-end/);
 			return { vm, line: a.s.text.match(/cache-(\w+)-end/)![1] };
 		};
-		assert.equal((await sizes({ codeCacheMiB: 9 })).line, "kwcache9of9i");
+		assert.equal((await sizes({ codeCacheMiB: 11 })).line, "kwcache11of11i");
 		const { vm, line } = await sizes({ codeCacheMiB: 16 });
-		assert.equal(line, "kwcache9of16i");
+		assert.equal(line, "kwcache11of16i");
 		const snap = await vm.snapshot({ stop: true });
-		assert.equal((await sizes({ restore: snap, codeCacheMiB: 9 })).line, line);
+		assert.equal((await sizes({ restore: snap, codeCacheMiB: 11 })).line, line);
 	});
 
 	test("snapshot() asked for as soon as createKernel() resolves, while the kernel boots, settles; the guest and its restore boot on", async (t) => {

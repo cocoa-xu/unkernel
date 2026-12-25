@@ -349,10 +349,11 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
         const charged = b.ninsn;
         left -= charged;
         var blk = b;
-        var first: [*]const Op = arena + cpu.opIndex(blk.op);
-        var o = first;
+        var first: [*]const Op = undefined;
+        var o: [*]const Op = undefined;
         // Budget runOps may spend on further self-loop passes.
         var cap = left;
+        var ops_ready = false;
         if (kwemu.stats_on) axReason(cpu, Ax.never);
         if (jc.enabled) {
             const go = jit.C.ready(cpu, blk);
@@ -388,7 +389,6 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
                     left -= blk.ninsn;
                     entered = blk;
                 }
-                first = arena + cpu.opIndex(blk.op);
                 const code: u32 = @intCast(ret & 0xff);
                 if (kwemu.stats_on) {
                     xk = jitStats(cpu, entered, blk, jl -% (ret >> 8), code);
@@ -421,7 +421,9 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
                 const fp_fail = jc.fpHandBack(cpu, xs, blk, cpu.icount +% (start - left));
                 jc.ivHandBack(cpu, xs, blk, code, fp_fail);
                 jc.spanHandBack(cpu, xs, blk, cpu.icount +% (start - left));
+                first = arena + cpu.opIndex(blk.op);
                 o = first + code;
+                ops_ready = true;
                 cap = 0;
                 if (kwemu.stats_on) {
                     const dyn = jit.supported(first[code]);
@@ -431,11 +433,18 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
                 }
             } else if (blk.jx.st != jc.never) {
                 cap = @min(left, blk.jx.st);
+                first = arena + cpu.opIndex(blk.op);
+                o = first;
+                ops_ready = true;
                 // A self-loop's passes per entry, for page windows (SIMD);
                 // a block that is none pays one compare (jc.ivEnter).
                 if (jc.simd_ok) jc.ivEnter(blk, jit.selfLoop, first);
                 if (kwemu.stats_on) axReason(cpu, Ax.countdown);
             }
+        }
+        if (!ops_ready) {
+            first = arena + cpu.opIndex(blk.op);
+            o = first;
         }
         x[ops.zr] = 0; // XZR while the ops run (compiled code left pc there)
         // Self-loop passes that fit `cap` run inside runOps.

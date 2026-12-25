@@ -26,10 +26,10 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/include/asm/kw_emu.h      | 284 ++++++++++++++
  arch/wasm/include/asm/kwcpu.h       |  34 ++
  arch/wasm/include/asm/mmu_context.h |  33 ++
- arch/wasm/include/asm/tlbflush.h    |  30 ++
+ arch/wasm/include/asm/tlbflush.h    |  37 ++
  arch/wasm/kernel/kwemu_stub.c       |  52 +++
- arch/wasm/mm/tlb.c                  | 554 ++++++++++++++++++++++++++++
- 7 files changed, 1009 insertions(+)
+ arch/wasm/mm/tlb.c                  | 577 ++++++++++++++++++++++++++++
+ 7 files changed, 1039 insertions(+)
  create mode 100644 arch/wasm/include/asm/cacheflush.h
  create mode 100644 arch/wasm/include/asm/kw_emu.h
  create mode 100644 arch/wasm/include/asm/kwcpu.h
@@ -435,7 +435,7 @@ diff --git a/arch/wasm/include/asm/tlbflush.h b/arch/wasm/include/asm/tlbflush.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/tlbflush.h
-@@ -0,0 +1,30 @@
+@@ -0,0 +1,37 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#ifndef _ASM_WASM_TLBFLUSH_H
@@ -452,6 +452,13 @@ new file mode 100644
 +void flush_tlb_page(struct vm_area_struct *vma, unsigned long addr);
 +void flush_tlb_range(struct vm_area_struct *vma, unsigned long start,
 +		     unsigned long end);
++
++bool kw_is_loaded_mm(struct mm_struct *mm);
++void kw_uaccess_flush_all(void);
++void kw_uaccess_flush_range(unsigned long start, unsigned long end);
++#ifdef CONFIG_SMP
++void kw_uaccess_flush_cpu(int cpu);
++#endif
 +
 +/* wasm_yield() from task context; SMP: flushes do not wait for it (tlb.c). */
 +#ifdef CONFIG_SMP
@@ -527,7 +534,7 @@ diff --git a/arch/wasm/mm/tlb.c b/arch/wasm/mm/tlb.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/mm/tlb.c
-@@ -0,0 +1,554 @@
+@@ -0,0 +1,577 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * The kwemu software CPU: one per kernel CPU. Its translation cache plays
@@ -623,6 +630,11 @@ new file mode 100644
 +/* The mm whose page table the emulator currently walks. */
 +static struct mm_struct *kw_loaded_mm;
 +#endif
++
++bool kw_is_loaded_mm(struct mm_struct *mm)
++{
++	return mm == kw_loaded_mm;
++}
 +
 +void __init kw_cpu_alloc_boot(void)
 +{
@@ -802,6 +814,7 @@ new file mode 100644
 +		smp_mb();
 +		if (this_cpu_read(kw_tlb_stale)) {
 +			this_cpu_write(kw_tlb_stale, 0);
++			kw_uaccess_flush_all();
 +			kw_flush_tlb_all(wasm_kw_cpu);
 +		}
 +	}
@@ -818,6 +831,7 @@ new file mode 100644
 +			smp_mb();
 +			if (this_cpu_read(kw_tlb_stale)) {
 +				this_cpu_write(kw_tlb_stale, 0);
++				kw_uaccess_flush_all();
 +				kw_flush_tlb_all(wasm_kw_cpu);
 +			}
 +		}
@@ -835,11 +849,13 @@ new file mode 100644
 +	this_cpu_write(kw_tlb_lazy, 0);
 +	smp_mb();
 +	this_cpu_write(kw_tlb_stale, 0);
++	kw_uaccess_flush_all();
 +	kw_set_pgd(wasm_kw_cpu, __pa(next->pgd));
 +	cpumask_clear_cpu(smp_processor_id(), mm_cpumask(kw_loaded_mm));
 +#else
 +	if (next == kw_loaded_mm)
 +		return;
++	kw_uaccess_flush_all();
 +	kw_set_pgd(wasm_kw_cpu, __pa(next->pgd));
 +#endif
 +	kw_loaded_mm = next;
@@ -857,10 +873,13 @@ new file mode 100644
 +
 +	if (f->mm && f->mm != kw_loaded_mm)
 +		return;
-+	if (f->end)
++	if (f->end) {
++		kw_uaccess_flush_range(f->start, f->end);
 +		kw_flush_tlb_range(wasm_kw_cpu, f->start, f->end);
-+	else
++	} else {
++		kw_uaccess_flush_all();
 +		kw_flush_tlb_all(wasm_kw_cpu);
++	}
 +}
 +
 +/*
@@ -892,6 +911,7 @@ new file mode 100644
 +	}
 +	if (READ_ONCE(k->jit_busy)) {
 +		WRITE_ONCE(k->flush_all, 1);
++		kw_uaccess_flush_cpu(cpu);
 +		smp_mb();
 +		if (smp_load_acquire(&k->jit_busy))
 +			return true;
@@ -1009,27 +1029,35 @@ new file mode 100644
 +#else
 +void flush_tlb_all(void)
 +{
++	kw_uaccess_flush_all();
 +	kw_flush_tlb_all(wasm_kw_cpu);
 +}
 +
 +void flush_tlb_mm(struct mm_struct *mm)
 +{
-+	if (mm == kw_loaded_mm)
++	if (mm == kw_loaded_mm) {
++		kw_uaccess_flush_all();
 +		kw_flush_tlb_all(wasm_kw_cpu);
++	}
 +}
 +
 +void flush_tlb_page(struct vm_area_struct *vma, unsigned long addr)
 +{
-+	if (vma->vm_mm == kw_loaded_mm)
++	if (vma->vm_mm == kw_loaded_mm) {
++		kw_uaccess_flush_range(addr & PAGE_MASK,
++				       (addr & PAGE_MASK) + PAGE_SIZE);
 +		kw_flush_tlb_range(wasm_kw_cpu, addr & PAGE_MASK,
 +				   (addr & PAGE_MASK) + PAGE_SIZE);
++	}
 +}
 +
 +void flush_tlb_range(struct vm_area_struct *vma, unsigned long start,
 +		     unsigned long end)
 +{
-+	if (vma->vm_mm == kw_loaded_mm)
++	if (vma->vm_mm == kw_loaded_mm) {
++		kw_uaccess_flush_range(start, end);
 +		kw_flush_tlb_range(wasm_kw_cpu, start, end);
++	}
 +}
 +
 +void update_mmu_cache_range(struct vm_fault *vmf, struct vm_area_struct *vma,
@@ -1068,6 +1096,7 @@ new file mode 100644
 +	int self = get_cpu();
 +
 +	if (mm == kw_loaded_mm) {
++		kw_uaccess_flush_all();
 +		kw_set_pgd(wasm_kw_cpu, __pa(swapper_pg_dir));
 +		cpumask_clear_cpu(self, mm_cpumask(mm));
 +		kw_loaded_mm = &init_mm;
@@ -1077,6 +1106,7 @@ new file mode 100644
 +	put_cpu();
 +#else
 +	if (mm == kw_loaded_mm) {
++		kw_uaccess_flush_all();
 +		kw_set_pgd(wasm_kw_cpu, __pa(swapper_pg_dir));
 +		kw_loaded_mm = &init_mm;
 +	}

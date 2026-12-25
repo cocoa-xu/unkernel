@@ -25,15 +25,15 @@ it from each other at every block.
 Co-developed-by: Joel Severin <joel.severin@icemanor.se>
 Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
- arch/wasm/include/asm/irq.h      |  62 +++++
+ arch/wasm/include/asm/irq.h      |  64 +++++
  arch/wasm/include/asm/irq_work.h |  15 ++
  arch/wasm/include/asm/irqflags.h |  98 ++++++++
  arch/wasm/include/asm/time.h     |  25 ++
- arch/wasm/kernel/irq.c           | 396 +++++++++++++++++++++++++++++++
+ arch/wasm/kernel/irq.c           | 418 +++++++++++++++++++++++++++++++
  arch/wasm/kernel/irqflags.c      |  10 +
  arch/wasm/kernel/sync.c          |  75 ++++++
  arch/wasm/kernel/time.c          | 127 ++++++++++
- 8 files changed, 808 insertions(+)
+ 8 files changed, 832 insertions(+)
  create mode 100644 arch/wasm/include/asm/irq.h
  create mode 100644 arch/wasm/include/asm/irq_work.h
  create mode 100644 arch/wasm/include/asm/irqflags.h
@@ -47,7 +47,7 @@ diff --git a/arch/wasm/include/asm/irq.h b/arch/wasm/include/asm/irq.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/irq.h
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,64 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#ifndef _ASM_WASM_IRQ_H
@@ -104,6 +104,8 @@ new file mode 100644
 +u32 *kw_irq_word_of(int cpu);
 +/* Set @bits in @cpu's word and wake it (any context, any CPU). */
 +void kw_irq_raise(int cpu, u32 bits);
++/* Block this CPU on its pending word until it differs from @cur or @timeout_ns elapses. */
++void kw_irq_wait(u32 *word, u32 cur, long long timeout_ns);
 +/* smp.c: run the IPIs in @bits (in interrupt context). */
 +void kw_handle_ipis(u32 bits);
 +#endif
@@ -267,7 +269,7 @@ diff --git a/arch/wasm/kernel/irq.c b/arch/wasm/kernel/irq.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/irq.c
-@@ -0,0 +1,396 @@
+@@ -0,0 +1,418 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * Interrupts. There is no asynchronous delivery: pending "interrupts" (the
@@ -310,9 +312,13 @@ new file mode 100644
 +static u8 kw_irq0_pad[KW_IRQ_WORD_ALIGN - sizeof(u32)] __used __section(".data..kw_irq0");
 +
 +#ifdef CONFIG_SMP
-+/* The other CPUs' words (index 0 is unused: CPU 0's is wasm_host_irqs). */
++/*
++ * The other CPUs' words (index 0's pending is unused: CPU 0's is
++ * wasm_host_irqs, while sleeping[0] tracks CPU 0's idle/wait state).
++ */
 +static struct {
 +	u32 pending;
++	u32 sleeping;
 +} __aligned(KW_IRQ_WORD_ALIGN) kw_irq_words[NR_CPUS];
 +
 +u32 *kw_irq_word_of(int cpu)
@@ -325,8 +331,20 @@ new file mode 100644
 +	u32 *word = kw_irq_word_of(cpu);
 +
 +	atomic_or(bits, (atomic_t *)word);
-+	/* Ends an idle wait: memory.atomic.wait32 there, Atomics.waitAsync on CPU 0. */
-+	__builtin_wasm_memory_atomic_notify((int *)word, ~0U);
++	/* Only enter the host futex wake when the target CPU is blocked. */
++	if (__atomic_load_n(&kw_irq_words[cpu].sleeping, __ATOMIC_SEQ_CST))
++		__builtin_wasm_memory_atomic_notify((int *)word, ~0U);
++}
++
++void kw_irq_wait(u32 *word, u32 cur, long long timeout_ns)
++{
++	int cpu = smp_processor_id();
++
++	__atomic_store_n(&kw_irq_words[cpu].sleeping, 1, __ATOMIC_SEQ_CST);
++	if (__atomic_load_n(word, __ATOMIC_SEQ_CST) == cur)
++		__builtin_wasm_memory_atomic_wait32((int *)word, (int)cur,
++						    timeout_ns);
++	__atomic_store_n(&kw_irq_words[cpu].sleeping, 0, __ATOMIC_RELAXED);
 +}
 +
 +/*
@@ -338,8 +356,11 @@ new file mode 100644
 +{
 +	int cpu;
 +
-+	for (cpu = 1; cpu < NR_CPUS; cpu++)
-+		WRITE_ONCE(kw_irq_words[cpu].pending, 0);
++	for (cpu = 0; cpu < NR_CPUS; cpu++) {
++		if (cpu)
++			WRITE_ONCE(kw_irq_words[cpu].pending, 0);
++		WRITE_ONCE(kw_irq_words[cpu].sleeping, 0);
++	}
 +}
 +
 +static u32 *kw_this_irq_word(void)
@@ -605,12 +626,15 @@ new file mode 100644
 +	kw_stack_drain();
 +	if (!kw_irq_pending() && timeout != 0) {
 +		__this_cpu_or(kw_slice_recut, KW_RECUT_GAP);
-+		if (smp_processor_id() == 0)
-+			kw_idle(timeout);	/* the host's devices may wake it too */
-+		else
++		if (smp_processor_id() == 0) {
++			__atomic_store_n(&kw_irq_words[0].sleeping, 1, __ATOMIC_SEQ_CST);
++			if (!__atomic_load_n(kw_this_irq_word(), __ATOMIC_SEQ_CST))
++				kw_idle(timeout);	/* the host's devices may wake it too */
++			__atomic_store_n(&kw_irq_words[0].sleeping, 0, __ATOMIC_RELAXED);
++		} else {
 +			/* Until an IPI (kw_irq_raise()) or the timer; no JSPI needed. */
-+			__builtin_wasm_memory_atomic_wait32((int *)kw_this_irq_word(),
-+							    0, timeout);
++			kw_irq_wait(kw_this_irq_word(), 0, timeout);
++		}
 +	}
 +#else
 +	if (!READ_ONCE(wasm_host_irqs) && timeout != 0) {

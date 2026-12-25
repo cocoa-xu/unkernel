@@ -31,8 +31,8 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/include/asm/smp.h      |  73 +++++++
  arch/wasm/include/asm/spinlock.h | 102 ++++++++++
  arch/wasm/kernel/smp.c           | 314 +++++++++++++++++++++++++++++++
- arch/wasm/kernel/wait.c          | 272 ++++++++++++++++++++++++++
- 4 files changed, 761 insertions(+)
+ arch/wasm/kernel/wait.c          | 271 ++++++++++++++++++++++++++
+ 4 files changed, 760 insertions(+)
  create mode 100644 arch/wasm/include/asm/smp.h
  create mode 100644 arch/wasm/include/asm/spinlock.h
  create mode 100644 arch/wasm/kernel/smp.c
@@ -546,7 +546,7 @@ diff --git a/arch/wasm/kernel/wait.c b/arch/wasm/kernel/wait.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/wait.c
-@@ -0,0 +1,272 @@
+@@ -0,0 +1,271 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * SMP: how a CPU waits for another. A guest CPU is a host thread that the
@@ -686,8 +686,7 @@ new file mode 100644
 +		return;
 +	if (cur && arch_local_save_flags() == ARCH_IRQ_ENABLED)
 +		return;
-+	__builtin_wasm_memory_atomic_wait32((int *)word, (int)cur,
-+			(u64)READ_ONCE(kw_spin_sleep_us) * NSEC_PER_USEC);
++	kw_irq_wait(word, cur, (long long)READ_ONCE(kw_spin_sleep_us) * NSEC_PER_USEC);
 +	/* Time passed outside the user slice (traps.c). */
 +	__this_cpu_or(kw_slice_recut, KW_RECUT_GAP);
 +}

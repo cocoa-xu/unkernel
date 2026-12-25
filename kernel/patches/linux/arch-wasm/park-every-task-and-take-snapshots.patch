@@ -1030,7 +1030,7 @@ new file mode 100644
 +			if (timer > 0 && timer < wait)
 +				wait = timer;
 +		}
-+		__builtin_wasm_memory_atomic_wait32((int *)word, (int)cur, wait);
++		kw_irq_wait(word, cur, wait);
 +	}
 +	WRITE_ONCE(*slot, 0);
 +	return true;

@@ -20,16 +20,18 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/include/asm/atomic.h           |  86 ++++++++++++++++++
  arch/wasm/include/asm/barrier.h          |  78 ++++++++++++++++
  arch/wasm/include/asm/cache.h            |  12 +++
- arch/wasm/include/asm/cmpxchg.h          | 111 +++++++++++++++++++++++
+ arch/wasm/include/asm/cmpxchg.h          | 150 +++++++++++++++++++++++
  arch/wasm/include/asm/delay.h            |  30 ++++++
  arch/wasm/include/asm/io.h               |  23 +++++
  arch/wasm/include/asm/linkage.h          |  15 +++
+ arch/wasm/include/asm/local.h            | 105 +++++++++++++++++
+ arch/wasm/include/asm/percpu.h           |  87 ++++++++++++++
  arch/wasm/include/asm/string.h           |  30 ++++++
  arch/wasm/include/uapi/asm/bitsperlong.h |  14 +++
  arch/wasm/include/uapi/asm/byteorder.h   |  12 +++
  arch/wasm/lib/delay.c                    |  20 ++++
  arch/wasm/lib/multi3.c                   |  25 +++++
- 13 files changed, 500 insertions(+)
+ 15 files changed, 731 insertions(+)
  create mode 100644 arch/wasm/include/asm/asm.h
  create mode 100644 arch/wasm/include/asm/atomic.h
  create mode 100644 arch/wasm/include/asm/barrier.h
@@ -38,6 +40,8 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  create mode 100644 arch/wasm/include/asm/delay.h
  create mode 100644 arch/wasm/include/asm/io.h
  create mode 100644 arch/wasm/include/asm/linkage.h
+ create mode 100644 arch/wasm/include/asm/local.h
+ create mode 100644 arch/wasm/include/asm/percpu.h
  create mode 100644 arch/wasm/include/asm/string.h
  create mode 100644 arch/wasm/include/uapi/asm/bitsperlong.h
  create mode 100644 arch/wasm/include/uapi/asm/byteorder.h
@@ -288,7 +292,7 @@ diff --git a/arch/wasm/include/asm/cmpxchg.h b/arch/wasm/include/asm/cmpxchg.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/cmpxchg.h
-@@ -0,0 +1,111 @@
+@@ -0,0 +1,150 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#ifndef _ASM_WASM_CMPXCHG_H
@@ -395,9 +399,48 @@ new file mode 100644
 +			(unsigned long long)(n), sizeof(*(ptr))));			\
 +})
 +
++static __always_inline unsigned long long __generic_cmpxchg_local(
++	volatile void *ptr, unsigned long long oldVal,
++	unsigned long long newVal, int size)
++{
++	unsigned long long cur;
++
++	/*
++	 * Interrupts on wasm are cooperative (never asynchronous), so a
++	 * CPU-local cmpxchg needs no locked atomic instruction.
++	 */
++	switch (size) {
++	case 1:
++		cur = *(volatile u8 *)ptr;
++		if (cur == (u8)oldVal)
++			*(volatile u8 *)ptr = (u8)newVal;
++		return cur;
++	case 2:
++		cur = *(volatile u16 *)ptr;
++		if (cur == (u16)oldVal)
++			*(volatile u16 *)ptr = (u16)newVal;
++		return cur;
++	case 4:
++		cur = *(volatile u32 *)ptr;
++		if (cur == (u32)oldVal)
++			*(volatile u32 *)ptr = (u32)newVal;
++		return cur;
++	case 8:
++		cur = *(volatile u64 *)ptr;
++		if (cur == (u64)oldVal)
++			*(volatile u64 *)ptr = (u64)newVal;
++		return cur;
++	default:
++		return __generic_xchg_called_with_bad_pointer();
++	}
++}
++
 +#define arch_cmpxchg64		arch_cmpxchg
-+#define arch_cmpxchg_local	arch_cmpxchg
-+#define arch_cmpxchg64_local	arch_cmpxchg
++#define arch_cmpxchg_local(ptr, o, n) ({						\
++	((__typeof__(*(ptr)))__generic_cmpxchg_local((ptr), (unsigned long long)(o),	\
++			(unsigned long long)(n), sizeof(*(ptr))));			\
++})
++#define arch_cmpxchg64_local	arch_cmpxchg_local
 +
 +#endif /* _ASM_WASM_CMPXCHG_H */
 diff --git a/arch/wasm/include/asm/delay.h b/arch/wasm/include/asm/delay.h
@@ -483,6 +526,208 @@ new file mode 100644
 +#define ASM_NL \n
 +
 +#endif /* _ASM_WASM_LINKAGE_H */
+diff --git a/arch/wasm/include/asm/local.h b/arch/wasm/include/asm/local.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/local.h
+@@ -0,0 +1,105 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _ASM_WASM_LOCAL_H
++#define _ASM_WASM_LOCAL_H
++
++#include <linux/types.h>
++#include <asm/rwonce.h>
++
++/*
++ * CPU-local signed long: on wasm, interrupts are never asynchronous, so plain
++ * loads and stores are atomic with respect to local IRQs without locked RMWs.
++ */
++typedef struct {
++	long v;
++} local_t;
++
++#define LOCAL_INIT(i)		{ (i) }
++#define local_read(l)		READ_ONCE((l)->v)
++#define local_set(l, i)		WRITE_ONCE((l)->v, (i))
++
++static __always_inline void local_add(long i, local_t *l)
++{
++	WRITE_ONCE(l->v, READ_ONCE(l->v) + i);
++}
++
++static __always_inline void local_sub(long i, local_t *l)
++{
++	WRITE_ONCE(l->v, READ_ONCE(l->v) - i);
++}
++
++static __always_inline void local_inc(local_t *l)
++{
++	local_add(1, l);
++}
++
++static __always_inline void local_dec(local_t *l)
++{
++	local_sub(1, l);
++}
++
++static __always_inline long local_add_return(long i, local_t *l)
++{
++	long v = READ_ONCE(l->v) + i;
++
++	WRITE_ONCE(l->v, v);
++	return v;
++}
++
++static __always_inline long local_sub_return(long i, local_t *l)
++{
++	return local_add_return(-i, l);
++}
++
++#define local_inc_return(l)		local_add_return(1, l)
++#define local_sub_and_test(i, l)	(local_sub_return((i), (l)) == 0)
++#define local_dec_and_test(l)		(local_sub_return(1, (l)) == 0)
++#define local_inc_and_test(l)		(local_add_return(1, (l)) == 0)
++#define local_add_negative(i, l)	(local_add_return((i), (l)) < 0)
++
++static __always_inline long local_xchg(local_t *l, long n)
++{
++	long old = READ_ONCE(l->v);
++
++	WRITE_ONCE(l->v, n);
++	return old;
++}
++
++static __always_inline long local_cmpxchg(local_t *l, long old, long new)
++{
++	long cur = READ_ONCE(l->v);
++
++	if (cur == old)
++		WRITE_ONCE(l->v, new);
++	return cur;
++}
++
++static __always_inline bool local_try_cmpxchg(local_t *l, long *oldp, long new)
++{
++	long cur = READ_ONCE(l->v);
++
++	if (cur == *oldp) {
++		WRITE_ONCE(l->v, new);
++		return true;
++	}
++	*oldp = cur;
++	return false;
++}
++
++static __always_inline long local_add_unless(local_t *l, long a, long u)
++{
++	long cur = READ_ONCE(l->v);
++
++	if (cur == u)
++		return 0;
++	WRITE_ONCE(l->v, cur + a);
++	return 1;
++}
++
++#define local_inc_not_zero(l)		local_add_unless((l), 1, 0)
++
++#define __local_inc(l)			local_inc(l)
++#define __local_dec(l)			local_dec(l)
++#define __local_add(i, l)		local_add((i), (l))
++#define __local_sub(i, l)		local_sub((i), (l))
++
++#endif /* _ASM_WASM_LOCAL_H */
+diff --git a/arch/wasm/include/asm/percpu.h b/arch/wasm/include/asm/percpu.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/percpu.h
+@@ -0,0 +1,87 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _ASM_WASM_PERCPU_H
++#define _ASM_WASM_PERCPU_H
++
++#ifndef __ASSEMBLER__
++
++#ifdef CONFIG_SMP
++#include <asm/asm.h>
++
++/*
++ * Each CPU's per-CPU offset lives in a Wasm global of its instance (entry.S),
++ * initialized in smp_prepare_boot_cpu() on CPU 0 and kw_secondary_start() /
++ * kw_secondary_restart() on secondaries (and kw_resume on snapshot restore).
++ */
++__ASM_DECL(kw_percpu_offset, iLONG)
++
++static __always_inline unsigned long __kw_my_cpu_offset(void)
++{
++	unsigned long off;
++
++	__asm__ volatile("global.get kw_percpu_offset\n\t"
++			 "local.set %0" : "=r"(off));
++	return off;
++}
++#define __my_cpu_offset __kw_my_cpu_offset()
++#endif /* CONFIG_SMP */
++
++/*
++ * On wasm, interrupts are strictly cooperative (taken only at explicit poll
++ * points, never asynchronously between instructions), and tasks never migrate
++ * mid-expression (ARCH_TASKS_STAY_ON_CPU). Therefore this_cpu_* operations do
++ * not need raw_local_irq_save/restore around them.
++ */
++#define this_cpu_read_1(pcp)			raw_cpu_generic_read(pcp)
++#define this_cpu_read_2(pcp)			raw_cpu_generic_read(pcp)
++#define this_cpu_read_4(pcp)			raw_cpu_generic_read(pcp)
++#define this_cpu_read_8(pcp)			raw_cpu_generic_read(pcp)
++
++#define this_cpu_write_1(pcp, val)		raw_cpu_generic_to_op(pcp, val, =)
++#define this_cpu_write_2(pcp, val)		raw_cpu_generic_to_op(pcp, val, =)
++#define this_cpu_write_4(pcp, val)		raw_cpu_generic_to_op(pcp, val, =)
++#define this_cpu_write_8(pcp, val)		raw_cpu_generic_to_op(pcp, val, =)
++
++#define this_cpu_add_1(pcp, val)		raw_cpu_generic_to_op(pcp, val, +=)
++#define this_cpu_add_2(pcp, val)		raw_cpu_generic_to_op(pcp, val, +=)
++#define this_cpu_add_4(pcp, val)		raw_cpu_generic_to_op(pcp, val, +=)
++#define this_cpu_add_8(pcp, val)		raw_cpu_generic_to_op(pcp, val, +=)
++
++#define this_cpu_and_1(pcp, val)		raw_cpu_generic_to_op(pcp, val, &=)
++#define this_cpu_and_2(pcp, val)		raw_cpu_generic_to_op(pcp, val, &=)
++#define this_cpu_and_4(pcp, val)		raw_cpu_generic_to_op(pcp, val, &=)
++#define this_cpu_and_8(pcp, val)		raw_cpu_generic_to_op(pcp, val, &=)
++
++#define this_cpu_or_1(pcp, val)			raw_cpu_generic_to_op(pcp, val, |=)
++#define this_cpu_or_2(pcp, val)			raw_cpu_generic_to_op(pcp, val, |=)
++#define this_cpu_or_4(pcp, val)			raw_cpu_generic_to_op(pcp, val, |=)
++#define this_cpu_or_8(pcp, val)			raw_cpu_generic_to_op(pcp, val, |=)
++
++#define this_cpu_add_return_1(pcp, val)		raw_cpu_generic_add_return(pcp, val)
++#define this_cpu_add_return_2(pcp, val)		raw_cpu_generic_add_return(pcp, val)
++#define this_cpu_add_return_4(pcp, val)		raw_cpu_generic_add_return(pcp, val)
++#define this_cpu_add_return_8(pcp, val)		raw_cpu_generic_add_return(pcp, val)
++
++#define this_cpu_xchg_1(pcp, nval)		raw_cpu_generic_xchg(pcp, nval)
++#define this_cpu_xchg_2(pcp, nval)		raw_cpu_generic_xchg(pcp, nval)
++#define this_cpu_xchg_4(pcp, nval)		raw_cpu_generic_xchg(pcp, nval)
++#define this_cpu_xchg_8(pcp, nval)		raw_cpu_generic_xchg(pcp, nval)
++
++#define this_cpu_cmpxchg_1(pcp, oval, nval)	raw_cpu_generic_cmpxchg(pcp, oval, nval)
++#define this_cpu_cmpxchg_2(pcp, oval, nval)	raw_cpu_generic_cmpxchg(pcp, oval, nval)
++#define this_cpu_cmpxchg_4(pcp, oval, nval)	raw_cpu_generic_cmpxchg(pcp, oval, nval)
++#define this_cpu_cmpxchg_8(pcp, oval, nval)	raw_cpu_generic_cmpxchg(pcp, oval, nval)
++#define this_cpu_cmpxchg64(pcp, oval, nval)	raw_cpu_generic_cmpxchg(pcp, oval, nval)
++#define this_cpu_cmpxchg128(pcp, oval, nval)	raw_cpu_generic_cmpxchg(pcp, oval, nval)
++
++#define this_cpu_try_cmpxchg_1(pcp, ovalp, nval)	raw_cpu_generic_try_cmpxchg(pcp, ovalp, nval)
++#define this_cpu_try_cmpxchg_2(pcp, ovalp, nval)	raw_cpu_generic_try_cmpxchg(pcp, ovalp, nval)
++#define this_cpu_try_cmpxchg_4(pcp, ovalp, nval)	raw_cpu_generic_try_cmpxchg(pcp, ovalp, nval)
++#define this_cpu_try_cmpxchg_8(pcp, ovalp, nval)	raw_cpu_generic_try_cmpxchg(pcp, ovalp, nval)
++#define this_cpu_try_cmpxchg64(pcp, ovalp, nval)	raw_cpu_generic_try_cmpxchg(pcp, ovalp, nval)
++#define this_cpu_try_cmpxchg128(pcp, ovalp, nval)	raw_cpu_generic_try_cmpxchg(pcp, ovalp, nval)
++
++#endif /* !__ASSEMBLER__ */
++
++#include <asm-generic/percpu.h>
++
++#endif /* _ASM_WASM_PERCPU_H */
 diff --git a/arch/wasm/include/asm/string.h b/arch/wasm/include/asm/string.h
 new file mode 100644
 --- /dev/null

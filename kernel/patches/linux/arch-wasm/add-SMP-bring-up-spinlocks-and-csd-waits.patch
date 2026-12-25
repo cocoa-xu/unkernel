@@ -30,9 +30,9 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
  arch/wasm/include/asm/smp.h      |  73 +++++++
  arch/wasm/include/asm/spinlock.h | 102 ++++++++++
- arch/wasm/kernel/smp.c           | 314 +++++++++++++++++++++++++++++++
+ arch/wasm/kernel/smp.c           | 327 +++++++++++++++++++++++++++++++
  arch/wasm/kernel/wait.c          | 271 ++++++++++++++++++++++++++
- 4 files changed, 760 insertions(+)
+ 4 files changed, 773 insertions(+)
  create mode 100644 arch/wasm/include/asm/smp.h
  create mode 100644 arch/wasm/include/asm/spinlock.h
  create mode 100644 arch/wasm/kernel/smp.c
@@ -227,7 +227,7 @@ diff --git a/arch/wasm/kernel/smp.c b/arch/wasm/kernel/smp.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/smp.c
-@@ -0,0 +1,314 @@
+@@ -0,0 +1,327 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * SMP: one instance of the kernel module per CPU, each in its own host
@@ -422,11 +422,23 @@ new file mode 100644
 +			 "global.set kw_irq_word" : : "r"(word) : "memory");
 +}
 +
++static void kw_percpu_offset_set(unsigned long off)
++{
++	__asm__ volatile("local.get %0\n\t"
++			 "global.set kw_percpu_offset" : : "r"(off) : "memory");
++}
++
++void __init smp_prepare_boot_cpu(void)
++{
++	kw_percpu_offset_set(__per_cpu_offset[0]);
++}
++
 +asmlinkage void __noreturn kw_secondary_start(void)
 +{
 +	unsigned int cpu = smp_processor_id();
 +	struct mm_struct *mm = &init_mm;
 +
++	kw_percpu_offset_set(__per_cpu_offset[cpu]);
 +	kw_irq_word_set(kw_irq_word_of(cpu));
 +	/* The idle task runs on this, the thread's first stack. */
 +	current_thread_info()->flags &= ~_TIF_NEVER_RUN;
@@ -458,6 +470,7 @@ new file mode 100644
 +{
 +	unsigned int cpu = smp_processor_id();
 +
++	kw_percpu_offset_set(__per_cpu_offset[cpu]);
 +	kw_irq_word_set(kw_irq_word_of(cpu));
 +	kw_host_reset(wasm_kw_cpu);
 +	kw_park_cpu_resume(cpu);

@@ -46,10 +46,10 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/include/asm/processor.h    |  98 +++++
  arch/wasm/include/asm/stacktrace.h   |  16 +
  arch/wasm/include/asm/thread_info.h  |  51 +++
- arch/wasm/kernel/entry.S             | 174 +++++++++
+ arch/wasm/kernel/entry.S             | 183 +++++++++
  arch/wasm/kernel/process.c           | 549 +++++++++++++++++++++++++++
  arch/wasm/kernel/traps.c             | 376 ++++++++++++++++++
- 9 files changed, 1352 insertions(+)
+ 9 files changed, 1361 insertions(+)
  create mode 100644 arch/wasm/include/asm/current.h
  create mode 100644 arch/wasm/include/asm/entry-common.h
  create mode 100644 arch/wasm/include/asm/entry.h
@@ -347,7 +347,7 @@ diff --git a/arch/wasm/kernel/entry.S b/arch/wasm/kernel/entry.S
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/entry.S
-@@ -0,0 +1,174 @@
+@@ -0,0 +1,183 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#include <asm/thread_info.h>
@@ -372,6 +372,11 @@ new file mode 100644
 +.globl kw_irq_word
 +.globaltype kw_irq_word, iLONG
 +kw_irq_word:
++
++/* This CPU's per-CPU offset (__per_cpu_offset[cpu], asm/percpu.h). */
++.globl kw_percpu_offset
++.globaltype kw_percpu_offset, iLONG
++kw_percpu_offset:
 +#endif
 +
 +.section .text,"",@
@@ -433,9 +438,13 @@ new file mode 100644
 +	global.set __stack_pointer
 +
 +#ifdef CONFIG_SMP
-+	/* A global of the instance, as _start (head.S) sets it. */
++	/* Globals of the instance, as _start / smp_prepare_boot_cpu() set them. */
 +	iLONG.const wasm_host_irqs
 +	global.set kw_irq_word
++
++	iLONG.const __per_cpu_offset
++	iLONG.load 0
++	global.set kw_percpu_offset
 +#endif
 +
 +	call __kw_resume

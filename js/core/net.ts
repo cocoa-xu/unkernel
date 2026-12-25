@@ -225,6 +225,10 @@ export interface NetStackOptions {
 export interface NetStats {
 	rx: number;
 	tx: number;
+	/** Total Ethernet frame bytes delivered to the guest (inbound). */
+	rxBytes: number;
+	/** Total Ethernet frame bytes sent by the guest (outbound). */
+	txBytes: number;
 	tcpOpened: number;
 	/** UDP flows opened (DHCP and DNS are not flows). */
 	udpOpened: number;
@@ -666,7 +670,7 @@ export class NetStack implements NetDevice {
 		this.pings = 0;
 		this.ipId = 1;
 		this.output = () => {};
-		this.stats = { rx: 0, tx: 0, tcpOpened: 0, udpOpened: 0, dns: 0 };
+		this.stats = { rx: 0, tx: 0, rxBytes: 0, txBytes: 0, tcpOpened: 0, udpOpened: 0, dns: 0 };
 		if (this.tunnel) {
 			this.stats.tunnel = newTunnelStats();
 			this.tunnel.onPacket = (ip) => this.tunnelInput(ip);
@@ -681,6 +685,7 @@ export class NetStack implements NetDevice {
 	/** Frame from the guest. */
 	send(frame: Uint8Array): void {
 		this.stats.rx++;
+		this.stats.txBytes += frame.length;
 		try {
 			this.input(frame);
 		} catch (e) {
@@ -709,6 +714,7 @@ export class NetStack implements NetDevice {
 
 	emit(frame: Uint8Array): void {
 		this.stats.tx++;
+		this.stats.rxBytes += frame.length;
 		this.output(frame);
 	}
 

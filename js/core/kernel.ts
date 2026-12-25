@@ -34,7 +34,7 @@
 
 import { BlockHost, CowDisk, DIRECT_COUNTER_WORDS, FlushTracker, isReadOnlyDisk, type BlockDevice, type DiskSnapshotState } from "./block.ts";
 import { ConsoleRing, ConsoleRingReader, newConsoleRing, type ConsoleFull } from "./console-ring.ts";
-import { ConsoleOrder, MAX_CPUS, type CpuBlocker, type CpuEndpoint, type CpuInit, type CpuLimit, type CpuLimitReason, type CpuMessage } from "./cpu.ts";
+import { ConsoleOrder, GO_FAILED, GO_READY_INIT, GO_RUN, GO_WAIT_INIT, MAX_CPUS, type CpuBlocker, type CpuEndpoint, type CpuInit, type CpuLimit, type CpuLimitReason, type CpuMessage } from "./cpu.ts";
 import { DisplayHost, type DisplayMode, type DisplayOption } from "./display.ts";
 import { InputHost, type InputState } from "./input.ts";
 import { Profiler, profileOff, type ProfileOptions, type SamplerHandle, type SamplerInit } from "./profile.ts";
@@ -45,7 +45,7 @@ import { ShmDevice } from "./shm.ts";
 import { IRQ_SERIAL, SerialDevice, type SerialDown } from "./serial.ts";
 import { BluetoothDevice, IRQ_BT, type BtDown } from "./bluetooth.ts";
 import { IRQ_USB, UsbDevice } from "./usb.ts";
-import { HOLD_CLOCK_LAG_MS, SNAPSHOT_COMMIT_TIMEOUT_MS, SnapshotCommitError, awakeTimeout, copySnapshotMemory, restoreSnapshotMemory, snapshotCpuMismatch, snapshotDeviceMismatch, snapshotDiskMismatch, type DeviceSnapshots, type KernelSnapshot, type SnapshotOptions } from "./snapshot.ts";
+import { HOLD_CLOCK_LAG_MS, SNAPSHOT_BUSY_RETRIES, SNAPSHOT_BUSY_RETRY_MS, SNAPSHOT_COMMIT_TIMEOUT_MS, SnapshotCommitError, awakeTimeout, copySnapshotMemory, isKernelSnapshot, isSnapshotSource, openSnapshotSource, restoreSnapshotMemory, snapshotCpuMismatch, snapshotDeviceMismatch, snapshotDiskMismatch, type DeviceSnapshots, type KernelSnapshot, type OpenSnapshotOptions, type OpenedSnapshotSource, type RestoreSource, type SnapshotOptions } from "./snapshot.ts";
 import { SMP_PATCH_SECTION } from "./kpatch.ts";
 import { VirtioHost } from "./virtio.ts";
 import { VirtioGpu, type GpuBackend } from "./virtio-gpu.ts";
@@ -87,6 +87,9 @@ interface SnapshotWaiter {
 	commit?: SnapshotOptions["commit"];
 	commitTimeoutMs: number;
 	hold?: SnapshotOptions["hold"];
+	/** The IRQ bits raised for this snapshot, raised again on a busy-queue retry. */
+	bits: number;
+	retries: number;
 }
 
 /**
@@ -117,6 +120,10 @@ export interface NetDevice {
 	send(frame: Uint8Array): void;
 	/** Release host resources (connections, sockets). */
 	close?(): void;
+	/** What a snapshot keeps of the host side (NetStack: its backend's, e.g. Wisp's fake addresses), as JSON data. */
+	saveState?(): Record<string, unknown> | undefined;
+	/** A restore gives it back, before the guest runs. */
+	restoreState?(state: Record<string, unknown>): void;
 }
 
 /** Detail of the "memory" boot stage. */
@@ -242,13 +249,20 @@ export interface KernelConfig {
 	 */
 	jit?: boolean;
 	/**
-	 * Resume this snapshot (snapshot()) instead of booting: same kernel
-	 * build, memory size and type, and as many CPUs (`cpus`, which an SMP
+	 * Resume this snapshot (snapshot()) or streaming SnapshotSource instead of booting:
+	 * same kernel build, memory size and type, and as many CPUs (`cpus`, which an SMP
 	 * snapshot needs the platform to start). initrd and cmdline are ignored.
 	 * `disks` must match the snapshot (snapshotDiskMismatch). A forkable
 	 * snapshot needs the same base images for its CowDisk overlays.
 	 */
-	restore?: KernelSnapshot;
+	restore?: RestoreSource | OpenedSnapshotSource;
+	/** @internal Platform hooks for opening a SnapshotSource (readFile, openOpfs). */
+	openSnapshotOpts?: OpenSnapshotOptions;
+	/**
+	 * @internal Called after snapshot memory, overlays, EOF, and SHA-256 have been
+	 * verified, right before clock sync, overlay loading, secondary CPU release, and `kw_resume()`.
+	 */
+	onRestoreVerified?: (meta: Pick<KernelSnapshot, "devices">, signal?: AbortSignal) => Promise<void> | void;
 	/**
 	 * CPUs to offer an SMP kernel (CONFIG_SMP), each one more instance of
 	 * the module in its own thread (spawnCpu). Default 1, at most MAX_CPUS.
@@ -578,8 +592,7 @@ export class Kernel {
 			this.vsock.close();
 			this.shm.close();
 			for (const c of this.secondaries) c.terminate();
-			for (const c of this.standby.values()) c.ep.terminate();
-			this.standby.clear();
+			this.terminateStandby();
 		});
 		this.exports = undefined;
 		this.irqAddr = undefined;
@@ -630,7 +643,7 @@ export class Kernel {
 		if (!this.secondaries.length || this.irqAddr === undefined) return;
 		const r = Atomics.waitAsync(new Int32Array(this.memory.buffer), this.irqAddr >> 2, 0, timeoutMs);
 		if (r.async) void r.value.then(done);
-		else if (r.value === "not-equal") queueMicrotask(done);
+		else if (r.value === "not-equal" || r.value === "timed-out") queueMicrotask(done);
 	}
 
 	/** JIT counters per CPU (CPU 0 first; the others as their hosts last mirrored them). */
@@ -675,37 +688,86 @@ export class Kernel {
 	}
 
 	/**
+	 * Pre-warm secondary CPU threads (`1 .. cpus - 1`) before the kernel calls
+	 * `wasm_cpu_start`: when `waitInit` is true (during snapshot memory restore),
+	 * workers start their isolates/scripts in parallel and park on `GO_WAIT_INIT`
+	 * without touching `memory` until `releasePrewarmedCpus()` flips them to
+	 * `GO_READY_INIT`; otherwise they instantiate Wasm immediately and park on
+	 * `GO_READY_INIT` until `wasm_cpu_start` flips them to `GO_RUN`.
+	 */
+	prewarmCpus(resume: boolean, waitInit: boolean): void {
+		if (this.cpus <= 1 || !this.opts.spawnCpu || !this.sharedMemory || this.result || this.standby.size) return;
+		const initState = waitInit ? GO_WAIT_INIT : GO_READY_INIT;
+		for (let c = 1; c < this.cpus; c++) {
+			const go = new Int32Array(new SharedArrayBuffer(16));
+			Atomics.store(go, 0, initState);
+			const started = this.spawnCpuThread(c, 0n, go, false, resume, waitInit);
+			if (started) this.standby.set(c, { ...started, go });
+		}
+	}
+
+	/** Release standby CPU threads waiting on `GO_WAIT_INIT` so they instantiate Wasm in parallel with `kw_resume`. */
+	releasePrewarmedCpus(): void {
+		for (const w of this.standby.values()) {
+			if (Atomics.compareExchange(w.go, 0, GO_WAIT_INIT, GO_READY_INIT) === GO_WAIT_INIT)
+				Atomics.notify(w.go, 0);
+		}
+	}
+
+	/** Terminate and discard all unused standby CPU threads (on boot failure or abort). */
+	terminateStandby(): void {
+		for (const w of this.standby.values()) {
+			this.abandoned.add(w.ep);
+			Atomics.store(w.go, 0, GO_FAILED);
+			Atomics.notify(w.go, 0);
+			w.ep.terminate();
+		}
+		this.standby.clear();
+	}
+
+	/**
 	 * wasm_cpu_start(cpu, idle): start a secondary CPU's thread, or let its
 	 * waiting one run. A thread takes tens of milliseconds to start (a
 	 * worker's isolate and its script), and the kernel brings its CPUs up
-	 * one after another, each waiting for the last: the first one asked
-	 * for starts the threads of the CPUs after it too, which instantiate
-	 * the module and wait on their CpuInit.go for their turn. One that
-	 * cannot start then is started at its turn.
+	 * one after another, each waiting for the last: `prewarmCpus()` starts
+	 * them ahead of time (or the first `startCpu` starts any remaining ones),
+	 * and each waits on its `CpuInit.go` for its turn. One that failed while
+	 * waiting is started afresh at its turn.
 	 */
 	startCpu(cpu: number, idle: bigint): number {
 		if (!this.opts.spawnCpu || cpu < 1 || cpu >= this.cpus || this.result) return -ENOSYS;
 		if (!this.secondaries.length && !this.standby.size) {
 			for (let c = cpu + 1; c < this.cpus; c++) {
 				const go = new Int32Array(new SharedArrayBuffer(16));
-				const started = this.spawnCpuThread(c, 0n, go, false);
+				Atomics.store(go, 0, GO_READY_INIT);
+				const started = this.spawnCpuThread(c, 0n, go, false, this.restored, false);
 				if (started) this.standby.set(c, { ...started, go });
 			}
 		}
 		let waiting = this.standby.get(cpu);
 		if (waiting) {
 			this.standby.delete(cpu);
-			new BigInt64Array(waiting.go.buffer)[1] = idle;
-			// 2: the thread failed while it waited (cpu.ts), its message maybe still on its way.
-			if (Atomics.compareExchange(waiting.go, 0, 0, 1) === 0) Atomics.notify(waiting.go, 0);
-			else {
+			Atomics.store(new BigInt64Array(waiting.go.buffer), 1, idle);
+			// Transition GO_WAIT_INIT or GO_READY_INIT -> GO_RUN; GO_FAILED means the thread failed while waiting.
+			let released = false;
+			let cur = Atomics.load(waiting.go, 0);
+			while (cur === GO_WAIT_INIT || cur === GO_READY_INIT) {
+				const prev = Atomics.compareExchange(waiting.go, 0, cur, GO_RUN);
+				if (prev === cur) {
+					Atomics.notify(waiting.go, 0);
+					released = true;
+					break;
+				}
+				cur = prev;
+			}
+			if (!released) {
 				this.abandoned.add(waiting.ep);
 				waiting.ep.terminate();
 				this.log(`[host] the waiting thread of CPU ${cpu} failed; starting it afresh`);
 				waiting = undefined;
 			}
 		}
-		const started = waiting ?? this.spawnCpuThread(cpu, idle, undefined, true);
+		const started = waiting ?? this.spawnCpuThread(cpu, idle, undefined, true, this.restored, false);
 		if (!started) return -ENOSYS;
 		this.secondaries.push(started.ep);
 		this.jitMirrors.push(started.jitMirror);
@@ -714,7 +776,7 @@ export class Kernel {
 	}
 
 	/** Start CPU `cpu`'s thread (Platform.spawnCpu); undefined, logged, if the platform cannot. */
-	spawnCpuThread(cpu: number, idle: bigint, go: Int32Array | undefined, log: boolean): { ep: CpuEndpoint; jitMirror: Float64Array; blockCounters: Float64Array } | undefined {
+	spawnCpuThread(cpu: number, idle: bigint, go: Int32Array | undefined, log: boolean, resume = this.restored, waitInit = false): { ep: CpuEndpoint; jitMirror: Float64Array; blockCounters: Float64Array } | undefined {
 		const spawn = this.opts.spawnCpu!;
 		const flag = this.exports?.__wasm_init_memory_flag;
 		const jitMirror = new Float64Array(new SharedArrayBuffer(JIT_MIRROR_WORDS * 8));
@@ -722,12 +784,12 @@ export class Kernel {
 		let ep: CpuEndpoint;
 		try {
 			ep = spawn({
-				cpu, idle, go, module: this.opts.module, memory: this.memory, cpus: this.cpus,
+				cpu, idle, go, waitInit, module: this.opts.module, memory: this.memory, cpus: this.cpus,
 				initFlag: flag instanceof WebAssembly.Global ? Number(flag.value) : 0,
 				irqWord0: this.irqAddr ?? 0,
 				epochMs: performance.timeOrigin - this.wasi.monoOffset, clock: this.sharedClock(),
 				// A restored kernel starts its CPUs only to resume them (__kw_resume).
-				resume: this.restored,
+				resume,
 				jit: this.jit.stats.enabled, memory64: this.memory64, jitMirror,
 				console: this.conRing!.buffer, consoleFull: this.conReader ? "post" : "wait",
 				blocks: this.block.directDisks(), blockCounters,
@@ -1003,15 +1065,16 @@ export class Kernel {
 	 * not grow with the overlay. Resolves once the disks are durable or their
 	 * overlays are captured. `stop: true`
 	 * stops the kernel after the copy (exit kind "stopped"). Rejects if a
-	 * task does not park within 2 s (the error names it), if I/O is in
-	 * flight, if a disk cannot be part of a snapshot (one without
-	 * snapshotSeal, or a written in-memory overlay without `forkDisks`), or
-	 * if shm requests are waiting for the kernel. The other devices keep
-	 * their host side's state (DeviceSnapshots); vsock connections and the
-	 * network's TCP connections do not survive a restore (the guest's get
-	 * reset), except the 9p sessions of host file systems, which the vsock
-	 * device saves (VsockDevice.onSave; a request in flight on one makes
-	 * the snapshot point busy, VsockDevice.blocker()). An SMP kernel's
+	 * task does not park within 2 s (the error names it), if host queues
+	 * stay busy across retries (SNAPSHOT_BUSY_RETRIES), if a disk cannot be
+	 * part of a snapshot (one without
+	 * snapshotSeal, or a written in-memory overlay without `forkDisks`). The
+	 * other devices keep their host side's state (DeviceSnapshots, including
+	 * the network MAC and NetBackend.saveState() names); vsock
+	 * connections and the network's TCP connections do not survive a restore
+	 * (the guest's get reset), except the 9p sessions of host file systems,
+	 * which the vsock device saves (VsockDevice.onSave; a request in flight
+	 * on one makes the snapshot point busy, VsockDevice.blocker()). An SMP kernel's
 	 * snapshot records its CPU count (KernelSnapshot.cpus); a restore needs
 	 * as many, each task resuming on the CPU it ran on. With `commit`
 	 * (SnapshotOptions) the kernel waits at the consistent point until the
@@ -1042,33 +1105,14 @@ export class Kernel {
 			})();
 			if (why) return Promise.reject(new Error(`snapshot: disk wd${String.fromCharCode(97 + i)}: ${why}`));
 		}
+		// Both bits at once so the kernel takes them together (one it does not know is ignored).
+		const bits = 1 << IRQ_SNAPSHOT | (dropCaches ? 1 << IRQ_DROP_CACHES : 0);
 		const p = new Promise<KernelSnapshot>((resolve, reject) => (this.snapshotWaiter = {
-			resolve, reject, stop: stop || !!commit, commit, commitTimeoutMs: Math.max(0, Number(commitTimeoutMs) || 0), hold, forkDisks,
+			resolve, reject, stop: stop || !!commit, commit, commitTimeoutMs: Math.max(0, Number(commitTimeoutMs) || 0), hold, forkDisks, bits, retries: 0,
 		}));
-		// Both bits at once: the kernel takes them together (one it does not know is ignored).
-		this.setIrqBits(1 << IRQ_SNAPSHOT | (dropCaches ? 1 << IRQ_DROP_CACHES : 0));
+		this.setIrqBits(bits);
 		this.wake();
 		return p;
-	}
-
-	/** Put a snapshot into the fresh instance's memory (boot(), KernelConfig.restore). */
-	loadSnapshot(s: KernelSnapshot): void {
-		if (s.version !== 1) throw new Error(`snapshot: unsupported version ${s.version}`);
-		if (!this.exports?.kw_resume) throw new Error("snapshot: this kernel cannot resume one (no kw_resume)");
-		if (s.fingerprint !== this.fingerprint)
-			throw new Error(`snapshot: saved by another kernel build ("${s.fingerprint}", this one is "${this.fingerprint}")`);
-		// Overwrites the data segments that instantiation applied; the
-		// kernel then enters at kw_resume, never at _start.
-		const end = this.exports._end;
-		restoreSnapshotMemory(this.u8(), s.memory, end instanceof WebAssembly.Global ? Number(end.value) : undefined);
-		// Requests raised before the snapshot are gone; a console of another
-		// size makes hvc_wasm read the new one.
-		const resized = !!this.consoleSize && this.consoleSize !== s.consoleSize;
-		this.dv().setUint32(this.irqAddr!, resized ? 1 << IRQ_CONSOLE : 0, true);
-		if (!this.consoleSize) this.consoleSize = s.consoleSize;
-		this.wasi.monoOffset = s.monotonicMs - performance.now();
-		this.wasi.lastMonoNs = Math.max(0, Math.round(s.monotonicMs * 1e6));
-		this.restoreDevices(s.devices ?? {});
 	}
 
 	/** Which devices this machine has, as a snapshot records them (DeviceSnapshots keys). */
@@ -1086,7 +1130,10 @@ export class Kernel {
 		if (this.camera.enabled) d.camera = this.camera.probed ? this.camera.saveState() : null;
 		if (this.vsock.enabled) d.vsock = this.vsock.probed ? this.vsock.saveState() : null;
 		if (this.shm.enabled) d.shm = this.shm.probed ? this.shm.saveState() : null;
-		if (this.opts.net) d.network = this.netMac ? { mac: [...this.netMac] } : null;
+		if (this.opts.net) {
+			const backend = this.netMac ? this.opts.net.saveState?.() : undefined;
+			d.network = this.netMac ? { mac: [...this.netMac], ...(backend ? { backend } : {}) } : null;
+		}
 		if (this.gpu) d.gpu = this.virtio.probed ? { transport: this.virtio.saveState() } : null;
 		if (this.serial.enabled) d.serial = this.serial.probed ? this.serial.saveState() : null;
 		if (this.bluetooth.enabled) d.bluetooth = this.bluetooth.probed ? this.bluetooth.saveState() : null;
@@ -1116,6 +1163,7 @@ export class Kernel {
 		if (d.usb) this.usb.restoreState(d.usb);
 		if (d.network && this.opts.net) {
 			this.netMac = Uint8Array.from(d.network.mac);
+			if (d.network.backend) this.opts.net.restoreState?.(d.network.backend);
 			this.opts.net.attach?.(this);
 		}
 	}
@@ -1138,6 +1186,19 @@ export class Kernel {
 			this.netRx.length ? "network frames" : "", this.vsock.blocker(),
 			this.shm.busy ? "shm requests" : "", this.virtio.blocker()].filter(Boolean);
 		if (busy.length) {
+			// The kernel resumes every task and takes what waits for it, so ask again while
+			// still in progress (a stop or exit meanwhile rejects it). Skip state held by a guest program.
+			if (w.retries < SNAPSHOT_BUSY_RETRIES && !this.virtio.held()) {
+				w.retries++;
+				this.snapshotWaiter = w;
+				// Counted from the kernel's next suspension (a reaction runs only then), so its tasks run first.
+				void Promise.resolve().then(() => setTimeout(() => {
+					if (this.snapshotWaiter !== w || this.result) return;
+					this.setIrqBits(w.bits);
+					this.wake();
+				}, SNAPSHOT_BUSY_RETRY_MS));
+				return -EBUSY;
+			}
 			w.reject(new Error(`snapshot: ${busy.join(", ")} in flight`));
 			return -EBUSY;
 		}
@@ -1417,134 +1478,223 @@ export class Kernel {
 	 * halts; rejects if it cannot start (memory, instantiation, initrd size).
 	 */
 	async boot(signal?: AbortSignal): Promise<ExitResult> {
-		const { module, restore } = this.opts;
-		let loads: Array<{ disk: CowDisk; blocks: Map<number, Uint8Array> } | null> = [];
-		if (restore) {
-			// A disk that changed since the snapshot would not match the restored caches.
-			const why = snapshotCpuMismatch(restore, this.cpus)
-				?? snapshotDiskMismatch(restore.disks ?? [], this.block.disks)
-				?? snapshotDeviceMismatch(restore.devices ?? {}, this.devicesPresent(), this.opts.net?.mac)
-				?? (this.camera.enabled ? this.camera.restoreMismatch(restore.devices?.camera) : null);
-			if (why) throw new Error(`snapshot: ${why}`);
-			// Check every overlay now; they are loaded only once the restore cannot fail (after loadSnapshot), so that a refused restore leaves the caller's disks as they were.
-			// A loop, not a closure: one would keep `restore`, and with it the snapshot's memory, as long as the kernel runs.
-			const seen = new Set<CowDisk>();
-			for (const [i, d] of this.block.disks.entries()) {
-				const overlay = restore.disks[i]?.overlay;
-				if (overlay === undefined || !(d instanceof CowDisk)) {
-					loads.push(null);
-					continue;
-				}
-				try {
-					if (seen.has(d)) throw new Error("the same CowDisk is given for another disk");
-					seen.add(d);
-					loads.push({ disk: d, blocks: d.checkSnapshotOverlay(overlay) });
-				} catch (e) { throw new Error(`snapshot: disk wd${String.fromCharCode(97 + i)}: ${(e as Error).message}`, { cause: e }); }
+		const { module, restore: rawRestore } = this.opts;
+		let snap: KernelSnapshot | undefined;
+		let opened: OpenedSnapshotSource | undefined;
+		if (rawRestore) {
+			if (isKernelSnapshot(rawRestore)) {
+				snap = rawRestore;
+			} else if (typeof (rawRestore as OpenedSnapshotSource).restoreInto === "function") {
+				opened = rawRestore as OpenedSnapshotSource;
+			} else if (isSnapshotSource(rawRestore)) {
+				opened = await openSnapshotSource(rawRestore, { ...this.opts.openSnapshotOpts, signal });
+			} else {
+				throw new TypeError("snapshot: invalid restore source");
 			}
 		}
-		const memoryMiB = restore ? restore.memory.byteLength / 1048576 : this.opts.memoryMiB ?? 2048;
-		const bundled = bundledBoot(module);
-		const initrd = restore ? null : this.opts.initrd === undefined ? bundled.initrd : this.opts.initrd;
-		const cmdline = this.opts.cmdline ?? bundled.cmdline ?? "";
-		const memImport = WebAssembly.Module.imports(module).find((i) => i.kind === "memory");
-		if (!memImport) throw new Error("vmlinux must import its memory");
-		const guessed = this.opts.memory64 === undefined && !restore;
-		this.memory64 = restore ? restore.memory64 : guessed ? moduleIsMemory64(module) : !!this.opts.memory64;
-		this.sharedMemory = moduleIsSharedMemory(module);
-		if (restore) {
-			// No fallback sizes: the kernel sized RAM from this memory at boot.
-			this.memory = Kernel.newMemory(restore.memory.byteLength / 65536, this.memory64, this.sharedMemory);
-			this.onStage("memory", { mib: memoryMiB, requestedMiB: memoryMiB, failures: [], memory64: this.memory64 });
-		} else {
-			this.memory = this.allocateMemory(memoryMiB, initrd?.length ?? 0);
-		}
-		// The kernel reads its command line (argv[1]) and initrd (/initrd in
-		// the preopened "/") through WASI (arch/wasm/kernel/wasi.c).
-		this.wasi = new WasiHost(this, {
-			args: cmdline ? ["vmlinux", cmdline] : ["vmlinux"],
-			files: initrd?.length ? { initrd } : {},
-		});
-
-		this.onStage("instantiate");
-		// The JS API does not show whether the memory import is shared (a
-		// kernel linked with --shared-memory), so that is a guess
-		// (moduleIsSharedMemory): retry once with the other sharing when the
-		// engine says it was wrong; and, for a guessed memory type (a module
-		// without target_features), once with the other type.
-		let instance: WebAssembly.Instance | undefined;
-		let flippedShared = false, flippedType = !guessed;
-		while (!instance) {
-			try {
-				instance = await WebAssembly.instantiate(module, this.imports());
-			} catch (e) {
-				if (!(e instanceof WebAssembly.LinkError)) throw e;
-				const pages = this.memory.buffer.byteLength / 65536;
-				let memory64 = this.memory64, shared = this.sharedMemory;
-				if (!flippedShared && /\bshared\b/i.test(e.message)) {
-					flippedShared = true;
-					shared = !shared;
-				} else if (!flippedType) {
-					flippedType = true;
-					memory64 = !memory64;
-				} else throw e;
-				try {
-					this.memory = Kernel.newMemory(pages, memory64, shared);
-				} catch {
-					throw e;
+		const meta = snap ?? opened?.header;
+		const isRestore = !!meta;
+		try {
+			let loads: Array<{ disk: CowDisk; blocks: Map<number, Uint8Array> } | null> = [];
+			if (meta) {
+				// A disk that changed since the snapshot would not match the restored caches.
+				const why = snapshotCpuMismatch(meta, this.cpus)
+					?? snapshotDiskMismatch(meta.disks ?? [], this.block.disks)
+					?? snapshotDeviceMismatch(meta.devices ?? {}, this.devicesPresent(), this.opts.net?.mac)
+					?? (this.camera.enabled ? this.camera.restoreMismatch(meta.devices?.camera) : null);
+				if (why) throw new Error(`snapshot: ${why}`);
+				// Check every overlay now for an in-memory KernelSnapshot; they are loaded only once the restore cannot fail, so that a refused restore leaves the caller's disks as they were.
+				// A loop, not a closure: one would keep `snap`, and with it the snapshot's memory, as long as the kernel runs.
+				if (snap) {
+					const seen = new Set<CowDisk>();
+					for (const [i, d] of this.block.disks.entries()) {
+						const overlay = snap.disks[i]?.overlay;
+						if (overlay === undefined || !(d instanceof CowDisk)) {
+							loads.push(null);
+							continue;
+						}
+						try {
+							if (seen.has(d)) throw new Error("the same CowDisk is given for another disk");
+							seen.add(d);
+							loads.push({ disk: d, blocks: d.checkSnapshotOverlay(overlay) });
+						} catch (e) { throw new Error(`snapshot: disk wd${String.fromCharCode(97 + i)}: ${(e as Error).message}`, { cause: e }); }
+					}
 				}
-				if (memory64 !== this.memory64) this.log(`[host] memory type guess was wrong (${e.message}); using a ${memory64 ? "64" : "32"}-bit memory`);
-				this.memory64 = memory64;
-				this.sharedMemory = shared;
 			}
-		}
-		const ex = (this.exports = instance.exports);
-		const addr = (name: string) => {
-			const g = ex[name];
-			if (!(g instanceof WebAssembly.Global)) throw new Error(`missing export ${name}`);
-			return Number(g.value);
-		};
+			const memoryBytes = snap ? snap.memory.byteLength : opened ? opened.header.memoryBytes : 0;
+			const memoryMiB = isRestore ? memoryBytes / 1048576 : this.opts.memoryMiB ?? 2048;
+			const bundled = bundledBoot(module);
+			const initrd = isRestore ? null : this.opts.initrd === undefined ? bundled.initrd : this.opts.initrd;
+			const cmdline = this.opts.cmdline ?? bundled.cmdline ?? "";
+			const memImport = WebAssembly.Module.imports(module).find((i) => i.kind === "memory");
+			if (!memImport) throw new Error("vmlinux must import its memory");
+			const guessed = this.opts.memory64 === undefined && !isRestore;
+			this.memory64 = meta ? meta.memory64 : guessed ? moduleIsMemory64(module) : !!this.opts.memory64;
+			this.sharedMemory = moduleIsSharedMemory(module);
+			if (isRestore) {
+				// No fallback sizes: the kernel sized RAM from this memory at boot.
+				this.memory = Kernel.newMemory(memoryBytes / 65536, this.memory64, this.sharedMemory);
+				this.onStage("memory", { mib: memoryMiB, requestedMiB: memoryMiB, failures: [], memory64: this.memory64 });
+			} else {
+				this.memory = this.allocateMemory(memoryMiB, initrd?.length ?? 0);
+			}
+			// The kernel reads its command line (argv[1]) and initrd (/initrd in
+			// the preopened "/") through WASI (arch/wasm/kernel/wasi.c).
+			this.wasi = new WasiHost(this, {
+				args: cmdline ? ["vmlinux", cmdline] : ["vmlinux"],
+				files: initrd?.length ? { initrd } : {},
+			});
 
-		this.irqAddr = addr("wasm_host_irqs");
-		this.fingerprint = ex.linux_banner instanceof WebAssembly.Global ? this.cstr(addr("linux_banner"), 512).trim() : "";
-		// kwemu asks for the JIT in kw_cpu_init, early in _start (and in
-		// kw_host_reset after a restore).
-		this.jit.attach(ex);
+			this.onStage("instantiate");
+			// The JS API does not show whether the memory import is shared (a
+			// kernel linked with --shared-memory), so that is a guess
+			// (moduleIsSharedMemory): retry once with the other sharing when the
+			// engine says it was wrong; and, for a guessed memory type (a module
+			// without target_features), once with the other type.
+			let instance: WebAssembly.Instance | undefined;
+			let flippedShared = false, flippedType = !guessed;
+			while (!instance) {
+				try {
+					instance = await WebAssembly.instantiate(module, this.imports());
+				} catch (e) {
+					if (signal?.aborted || this.result) throw new Error(signal?.aborted ? "aborted" : this.result!.reason);
+					if (!(e instanceof WebAssembly.LinkError)) throw e;
+					const pages = this.memory.buffer.byteLength / 65536;
+					let memory64 = this.memory64, shared = this.sharedMemory;
+					if (!flippedShared && /\bshared\b/i.test(e.message)) {
+						flippedShared = true;
+						shared = !shared;
+					} else if (!flippedType) {
+						flippedType = true;
+						memory64 = !memory64;
+					} else throw e;
+					try {
+						this.memory = Kernel.newMemory(pages, memory64, shared);
+					} catch {
+						throw e;
+					}
+					if (memory64 !== this.memory64) this.log(`[host] memory type guess was wrong (${e.message}); using a ${memory64 ? "64" : "32"}-bit memory`);
+					this.memory64 = memory64;
+					this.sharedMemory = shared;
+				}
+			}
+			if (signal?.aborted || this.result) throw new Error(signal?.aborted ? "aborted" : this.result!.reason);
+			const ex = (this.exports = instance.exports);
+			const addr = (name: string) => {
+				const g = ex[name];
+				if (!(g instanceof WebAssembly.Global)) throw new Error(`missing export ${name}`);
+				return Number(g.value);
+			};
 
-		// The kernel copies the initrd into memory it allocates (top-down);
-		// refuse to boot early if that cannot leave the kernel 32 MiB.
-		if (initrd?.length) {
-			const memSize = this.memory.buffer.byteLength;
-			const start = Math.floor((memSize - initrd.length) / 4096) * 4096;
-			// _end (Linux's linker script); a kernel linked without one exports wasm-ld's __heap_base.
-			const kernelEnd = ex._end instanceof WebAssembly.Global ? addr("_end") : addr("__heap_base");
-			if (start < kernelEnd + 32 * 1024 * 1024)
-				throw new Error(`not enough memory for the ${(initrd.length / 1048576).toFixed(1)} MiB initrd ` +
-					`(have ${memSize / 1048576} MiB, need at least ${Math.ceil((kernelEnd + 32 * 1048576 + initrd.length) / 1048576) + 1} MiB)`);
-		}
+			this.irqAddr = addr("wasm_host_irqs");
+			this.fingerprint = ex.linux_banner instanceof WebAssembly.Global ? this.cstr(addr("linux_banner"), 512).trim() : "";
+			// kwemu asks for the JIT in kw_cpu_init, early in _start (and in
+			// kw_host_reset after a restore).
+			this.jit.attach(ex);
 
-		this.retFromFork = WebAssembly.promising(ex.ret_from_fork as (...args: unknown[]) => unknown) as Kernel["retFromFork"];
-		if (restore) {
-			this.loadSnapshot(restore);
-			// The memory holds it now: the Kernel does not keep the snapshot (nor the caller's config changed).
-			this.restored = true;
-			this.opts = { ...this.opts, restore: undefined };
-			// createKernel() rejects an aborted boot: then the disks stay as they were too.
-			if (signal?.aborted) throw new Error("aborted");
-			// Into the given disks: the caller's CowDisk objects and their options stay in use.
-			for (const l of loads) l?.disk.loadSnapshotOverlay(l.blocks);
-			loads = [];
+			// The kernel copies the initrd into memory it allocates (top-down);
+			// refuse to boot early if that cannot leave the kernel 32 MiB beside
+			// CPU 0's kwemu state (the last kw.cache= the kernel takes; without one
+			// 11 MiB: the kernel's default is more only where far more is free).
+			if (initrd?.length) {
+				const kernelArgs = cmdline.split(/\s+/);
+				if (kernelArgs.includes("--")) kernelArgs.length = kernelArgs.indexOf("--");
+				const caches = kernelArgs.filter((a) => /^kw\.cache=\d+$/.test(a)).map((a) => Number(a.slice(9))).filter((mib) => mib >= 11 && mib <= 24);
+				const spare = (32 + (caches.at(-1) ?? 11)) * 1024 * 1024;
+				const memSize = this.memory.buffer.byteLength;
+				const start = Math.floor((memSize - initrd.length) / 4096) * 4096;
+				// _end (Linux's linker script); a kernel linked without one exports wasm-ld's __heap_base.
+				const kernelEnd = ex._end instanceof WebAssembly.Global ? addr("_end") : addr("__heap_base");
+				if (start < kernelEnd + spare)
+					throw new Error(`not enough memory for the ${(initrd.length / 1048576).toFixed(1)} MiB initrd ` +
+						`(have ${memSize / 1048576} MiB, need at least ${Math.ceil((kernelEnd + spare + initrd.length) / 1048576) + 1} MiB)`);
+			}
+
+			this.retFromFork = WebAssembly.promising(ex.ret_from_fork as (...args: unknown[]) => unknown) as Kernel["retFromFork"];
+			let restoreInput: Uint8Array | undefined;
+			if (meta) {
+				if (snap && snap.version !== 1) throw new Error(`snapshot: unsupported version ${snap.version}`);
+				if (!this.exports?.kw_resume) throw new Error("snapshot: this kernel cannot resume one (no kw_resume)");
+				if (meta.fingerprint !== this.fingerprint)
+					throw new Error(`snapshot: saved by another kernel build ("${meta.fingerprint}", this one is "${this.fingerprint}")`);
+				// Set restored monotonic clock before pre-warming secondary CPU threads so sharedClock() carries it.
+				this.wasi.monoOffset = meta.monotonicMs - performance.now();
+				this.wasi.lastMonoNs = Math.max(0, Math.round(meta.monotonicMs * 1e6));
+				this.restored = true;
+				// Pre-warm secondary CPU worker startup while streaming/copying memory; workers wait on GO_WAIT_INIT
+				// and never touch memory or instantiate Wasm until releasePrewarmedCpus() runs after restore finishes.
+				this.prewarmCpus(true, true);
+				const end = this.exports._end instanceof WebAssembly.Global ? this.exports._end
+					: this.exports.__heap_base instanceof WebAssembly.Global ? this.exports.__heap_base
+					: undefined;
+				const dstUsedEnd = end ? Number(end.value) : undefined;
+				if (opened) {
+					const src = opened;
+					opened = undefined;
+					const restoredDisks = await src.restoreInto(this.u8(), dstUsedEnd, signal);
+					if (signal?.aborted || this.result) throw new Error(signal?.aborted ? "aborted" : this.result!.reason);
+					restoreInput = src.input;
+					const seen = new Set<CowDisk>();
+					for (const [i, d] of this.block.disks.entries()) {
+						const overlay = restoredDisks[i]?.overlay;
+						if (overlay === undefined || !(d instanceof CowDisk)) {
+							loads.push(null);
+							continue;
+						}
+						try {
+							if (seen.has(d)) throw new Error("the same CowDisk is given for another disk");
+							seen.add(d);
+							loads.push({ disk: d, blocks: d.checkSnapshotOverlay(overlay) });
+						} catch (e) { throw new Error(`snapshot: disk wd${String.fromCharCode(97 + i)}: ${(e as Error).message}`, { cause: e }); }
+					}
+				} else if (snap) {
+					restoreSnapshotMemory(this.u8(), snap.memory, dstUsedEnd);
+					restoreInput = snap.input;
+				}
+				// createKernel() rejects an aborted/stopped boot: keep host mounts and disks untouched.
+				if (signal?.aborted || this.result) throw new Error(signal?.aborted ? "aborted" : this.result!.reason);
+				if (this.opts.onRestoreVerified) {
+					await this.opts.onRestoreVerified(meta, signal);
+					if (signal?.aborted || this.result) throw new Error(signal?.aborted ? "aborted" : this.result!.reason);
+				}
+				// Recompute restored monotonic clock AFTER streaming download & mount restoration so download
+				// duration never shifts the restored guest monotonic clock (neither CPU 0 nor secondary CPUs).
+				const restoreNs = Math.max(0, Math.round(meta.monotonicMs * 1e6));
+				this.wasi.monoOffset = meta.monotonicMs - performance.now();
+				this.wasi.lastMonoNs = restoreNs;
+				if (this.clockEpoch) this.clockEpoch[0] = performance.timeOrigin - this.wasi.monoOffset;
+				if (this.wasi.monoHigh) Atomics.store(this.wasi.monoHigh, 0, BigInt(restoreNs));
+				const resized = !!this.consoleSize && this.consoleSize !== meta.consoleSize;
+				this.dv().setUint32(this.irqAddr!, resized ? 1 << IRQ_CONSOLE : 0, true);
+				if (!this.consoleSize) this.consoleSize = meta.consoleSize;
+				this.restoreDevices(meta.devices ?? {});
+				// The memory holds it now: the Kernel does not keep the snapshot (nor the caller's config changed).
+				this.opts = { ...this.opts, restore: undefined };
+				// Into the given disks: the caller's CowDisk objects and their options stay in use.
+				for (const l of loads) l?.disk.loadSnapshotOverlay(l.blocks);
+				loads = [];
+				// Memory is completely restored; wake pre-warmed secondary CPUs to instantiate Wasm in parallel with kw_resume().
+				this.releasePrewarmedCpus();
+			} else {
+				// Cold boot: memory is initialized; pre-warm secondary CPUs in parallel with _start().
+				this.prewarmCpus(false, false);
+			}
+			// After a snapshot's memory: a saved kernel may have been sampling.
+			if (this.opts.profile) {
+				const p = new Profiler(this.opts.profile);
+				if (p.attach(this, this.opts.spawnSampler)) this.profiler = p;
+			} else if (isRestore) profileOff(this);
+			const entry = isRestore ? "kw_resume" : "_start";
+			const start = WebAssembly.promising(ex[entry] as () => unknown);
+			this.bootTime = performance.now();
+			this.onStage("start");
+			start().then(() => this.fatal(`${entry} returned`), (e) => this.onTrap(e));
+			if (restoreInput?.length) this.sendInput(restoreInput.slice());
+			return this.exited;
+		} catch (e) {
+			if (opened) await opened.close().catch(() => {});
+			this.terminateStandby();
+			throw e;
 		}
-		// After a snapshot's memory: a saved kernel may have been sampling.
-		if (this.opts.profile) {
-			const p = new Profiler(this.opts.profile);
-			if (p.attach(this, this.opts.spawnSampler)) this.profiler = p;
-		} else if (restore) profileOff(this);
-		const entry = restore ? "kw_resume" : "_start";
-		const start = WebAssembly.promising(ex[entry] as () => unknown);
-		this.bootTime = performance.now();
-		this.onStage("start");
-		start().then(() => this.fatal(`${entry} returned`), (e) => this.onTrap(e));
-		if (restore?.input.length) this.sendInput(restore.input.slice());
-		return this.exited;
 	}
 }

@@ -4,8 +4,9 @@
 
 export { IRQ_SYNC, Kernel, bundledBoot, moduleIsMemory64 } from "./kernel.ts";
 export type { BootStage, ExitKind, ExitResult, KernelConfig, KernelStats, MemoryStage, NetDevice } from "./kernel.ts";
-export { HOLD_CLOCK_LAG_MS, SNAPSHOT_COMMIT_TIMEOUT_MS, SnapshotCommitError, decodeSnapshot, encodeSnapshot, snapshotCpuMismatch, snapshotDeviceMismatch, snapshotDiskMismatch } from "./snapshot.ts";
-export type { DeviceKind, DeviceSnapshots, KernelSnapshot, SnapshotHoldDecision, SnapshotOptions } from "./snapshot.ts";
+export { HOLD_CLOCK_LAG_MS, SNAPSHOT_COMMIT_TIMEOUT_MS, SnapshotCommitError, decodeSnapshot, encodeSnapshot, isKernelSnapshot, isSnapshotSource, openSnapshotSource, parseSnapshotHeader, snapshotCpuMismatch, snapshotDeviceMismatch, snapshotDiskMismatch } from "./snapshot.ts";
+export type { DeviceKind, DeviceSnapshots, EncodeSnapshotOptions, KernelSnapshot, OpenSnapshotOptions, OpenedSnapshotSource, OpfsSnapshotFile, RestoreSource, SnapshotHeader, SnapshotHoldDecision, SnapshotOpfsSource, SnapshotOptions, SnapshotSource, SnapshotUrlSource } from "./snapshot.ts";
+export { LZ4_MAX_BLOCK_BYTES, lz4CompressBlock, lz4DecompressBlock, lz4DecompressBlockJs } from "./lz4.ts";
 export { BaseDisk, CowDisk, F_DISCARD, F_FLUSH, F_RO, F_WRITE_ZEROES, FlushTracker, HttpBase, readDistroHeader, SparseBase, ZERO_BLOCK, ZeroBase } from "./block.ts";
 export type { BlockDevice, BlockStats, CowDiskOptions, CowDiskStats, DiskBase, DiskSnapshotState, DistroHeader, HttpBaseOptions, HttpBaseStats, MaybePromise, OverlayStore, StoreIndex } from "./block.ts";
 export { DiskInUseError, OPFS_EXTENT, OpfsDisk } from "./opfs-disk.ts";
@@ -20,6 +21,9 @@ export type { NetTunnelConfig, NetTunnelStats } from "./net-tunnel.ts";
 export { createTailscaleClient, loadTailscale } from "./tailscale-load.ts";
 export type { ControlState as TailscaleControlState, TailscaleClient, TailscaleClientOptions, TailscaleEvent, TailscaleExitNodeStatus, TailscaleExitStatus, TailscalePeerStatus, TailscaleRegionStatus, TailscaleState, TailscaleStats, TailscaleStatus } from "./tailscale/client.ts";
 export { wispBackend } from "./net-wisp.ts";
+export { DUMBPIPE_ALPN, DUMBPIPE_HANDSHAKE, IROH_HTTP_PROXY_ALPN, IROH_SERVICE_NET_PREFIX, IrohHostBridge, buildHttpConnectRequest, createIrohOverlayBackend, readHttpConnectResponse } from "./net-iroh.ts";
+export type { IrohEvent, IrohFromWorker, IrohLoader, IrohServiceSpec, IrohSpec, IrohState, IrohStatus, IrohStreamHandle, IrohToWorker, IrohTransport, IrohWorkerOverlay } from "./net-iroh.ts";
+export { offlineBackend } from "./net.ts";
 export type { WispBackend, WispBackendOptions } from "./net-wisp.ts";
 export { fetchRoutes } from "./net-fetch.ts";
 export type { FetchRoute, FetchRoutesBackend, FetchRoutesOptions } from "./net-fetch.ts";
@@ -62,6 +66,8 @@ export { PtyError, TTY_DETACH_TIMEOUT, TTY_FEATURE_CONNECT, TTY_FEATURE_DETACH, 
 export type { AttachOptions, ConnectOptions, ExecOptions, ExecResult, GuestSocket, PipeOptions, Pty, PtyEnd, PtyErrorCode, PtyOptions, PtySize, PtyStartStage, SpawnOptions, Subprocess, TtyFrame, TtySessionSnapshot } from "./tty.ts";
 export { HTTP_MAX_HEADER_BYTES, fetchOver } from "./http.ts";
 export type { ByteDuplex, GuestConnect } from "./http.ts";
+export { WebSocketHandshakeError, websocketOver } from "./ws.ts";
+export type { GuestWebSocket, WebSocketClose, WebSocketOverOptions } from "./ws.ts";
 export { FS_DEFAULT_OWNER, FsError } from "./fs.ts";
 export type { Fs, FsAttr, FsDirEntry, FsFile, FsFileType, FsOpenFlags, FsSetAttr, FsStatFs } from "./fs.ts";
 export { MemoryFs } from "./memfs.ts";

@@ -34,9 +34,10 @@
 import { BaseDisk, CowDisk, F_RO, HttpBase, type BlockDevice, type CowDiskStats } from "./block.ts";
 import { OpfsDisk, type OpfsDiskStats } from "./opfs-disk.ts";
 import { BootError } from "./load.ts";
-import { NetStack, type NetBackend, type NetTunnel } from "./net.ts";
+import { NetStack, offlineBackend, type NetBackend, type NetTunnel } from "./net.ts";
 import type { ControlState } from "./tailscale/control.ts";
 import type { TailscaleClient, TailscaleEvent } from "./tailscale/client.ts";
+import type { IrohEvent, IrohLoader, IrohSpec, IrohTransport } from "./net-iroh.ts";
 import { fetchRoutes } from "./net-fetch.ts";
 import { wispBackend } from "./net-wisp.ts";
 
@@ -59,8 +60,12 @@ export interface FileDiskSpec extends SpecCommon {
 	readOnly?: boolean;
 	/** Writes go to an in-memory overlay and are lost at exit (the CLI's --snapshot). */
 	snapshot?: boolean;
-	/** As the distro image (CreateKernelOptions.distro): its SHA-256 (hex), the stamp a snapshot records (distro.ts); other disks ignore it. */
+	/** SHA-256 hex digest (64 hex digits) for read-only or distro disks: recorded as the snapshot stamp instead of file size/mtime. */
 	sha256?: string;
+	/** Expected canonical distro identity string for `lazyOpen: true` when attached as `distro`. */
+	identity?: string;
+	/** When attached as `distro` with `identity`, skip reading the first 64 KiB on open. */
+	lazyOpen?: boolean;
 }
 
 /** An image served over HTTP with Range support, read lazily, under a copy-on-write overlay. */
@@ -79,8 +84,16 @@ export interface HttpDiskSpec extends SpecCommon {
 	ignoreValidator?: boolean;
 	/** Take turns on the browser's HTTP cache (HttpBaseOptions.cacheTurns); default: on in browsers (js/web), off elsewhere. */
 	cacheTurns?: boolean;
-	/** As the distro image (CreateKernelOptions.distro): its SHA-256 (hex), the stamp a snapshot records (distro.ts); other disks ignore it. */
+	/** SHA-256 hex digest (64 hex digits): for read-only or distro disks, recorded as the snapshot stamp instead of URL/size/ETag; for persistent `lazyOpen` disks, pins the overlay's base identity. */
 	sha256?: string;
+	/** Expected image size in bytes (positive safe integer multiple of 512); required with `lazyOpen: true`. */
+	size?: number;
+	/** Expected disk/distro identity string for `lazyOpen: true` (required when attached as `distro` with `lazyOpen: true`). */
+	identity?: string;
+	/** Skip the opening 256 KiB Range probe when `size` (and `identity` for `distro`) is provided; performs 0 HTTP requests until first read(). */
+	lazyOpen?: boolean;
+	/** Optional HTTP fetch cache mode override (e.g. `"force-cache"` or `"default"` for sha256-pinned immutable URLs). */
+	cache?: RequestCache;
 }
 
 /** The persistent data disk (browsers: IndexedDB or OPFS; see js/web/disk.ts openDataDisk()). */
@@ -107,10 +120,14 @@ export interface NetSpec extends SpecCommon {
 	kind: "net";
 	backend:
 		| { kind: "direct" }
+		/** No way out: the device is there, every connection and lookup is refused (net.ts offlineBackend()). */
+		| { kind: "offline" }
 		| {
 			kind: "wisp"; servers: string | string[]; headers?: Record<string, string>;
 			/** Plain HTTP to these host names is answered with fetch() from these base URLs (net-fetch.ts fetchRoutes()). */
 			routes?: Record<string, string>;
+			/** Optional client-side allowlist of `host[:port1|port2]` rules (exact host or `*.domain`; bare IPs refused). */
+			hostRules?: string[];
 		};
 	/** TCP and UDP to the gateway (10.0.2.2) go to the host's 127.0.0.1 (direct only). */
 	hostLoopback?: boolean;
@@ -125,6 +142,12 @@ export interface NetSpec extends SpecCommon {
 	 * createKernel's `onTailscale`.
 	 */
 	tailscale?: TailscaleSpec;
+	/**
+	 * Optional Iroh QUIC stream overlay beside `backend` (and compatible with `tailscale`).
+	 * Routes configured `<alias>.iroh` services (203.0.113.0/24) via dumbpipe or custom ALPN,
+	 * and optionally proxies arbitrary outbound TCP via an `iroh-http-proxy/1` exit proxy.
+	 */
+	iroh?: IrohSpec;
 }
 
 /** A Tailscale node for the guest (NetSpec.tailscale; tailscale/client.ts TailscaleClientOptions). */
@@ -168,8 +191,10 @@ export type NetBackendSpec = NetSpec["backend"];
 
 /** What a factory gets besides its spec. */
 export interface DeviceContext {
-	/** The kernel module (for "bundled" templates). */
-	module: WebAssembly.Module;
+	/** The kernel module (for "bundled" templates), if already compiled. */
+	module?: WebAssembly.Module;
+	/** Lazy kernel module provider when disks open before Wasm compilation finishes. */
+	getModule?: () => Promise<WebAssembly.Module>;
 	log: (msg: string) => void;
 	/** A save of disk `index` failed (e.g. QuotaExceededError); the guest sees EIO for that flush. */
 	onDiskError: (index: number, error: unknown) => void;
@@ -182,18 +207,19 @@ export interface DeviceRegistry {
 	backends: Record<string, (spec: never, ctx: DeviceContext) => NetBackend>;
 }
 
-/** The universal kinds: "http" disks with the overlay in memory, and Wisp. */
+/** The universal kinds: "http" disks with the overlay in memory, Wisp, and offline. */
 export const coreDevices: DeviceRegistry = {
 	disks: {
 		async http(spec: HttpDiskSpec, ctx: DeviceContext) {
-			const opts = { chunkSize: spec.chunkSize, prefetch: spec.prefetch, ignoreValidator: spec.ignoreValidator, cacheTurns: spec.cacheTurns, log: ctx.log };
+			const opts = { chunkSize: spec.chunkSize, prefetch: spec.prefetch, ignoreValidator: spec.ignoreValidator, cacheTurns: spec.cacheTurns, size: spec.size, sha256: spec.readOnly ? undefined : spec.sha256, lazyOpen: spec.lazyOpen, cache: spec.cache, log: ctx.log };
 			if (spec.readOnly) return new BaseDisk(await HttpBase.open(spec.url, { ...opts, strict: true }), { sha256: spec.sha256 });
 			return new CowDisk(await HttpBase.open(spec.url, opts), { log: ctx.log });
 		},
 	},
 	backends: {
+		offline: () => offlineBackend(),
 		wisp: (spec: Extract<NetBackendSpec, { kind: "wisp" }>, ctx: DeviceContext) =>
-			wispBackend(spec.servers, { headers: spec.headers, log: ctx.log }),
+			wispBackend(spec.servers, { headers: spec.headers, hostRules: spec.hostRules, log: ctx.log }),
 	},
 };
 
@@ -230,8 +256,8 @@ export interface SkippedDisk {
 /** Close a disk built from a spec: its close() (OpfsDisk, DistroDisk, FileDisk) or its store's (a CowDisk). Errors are ignored. */
 export async function closeDisk(d: BlockDevice): Promise<void> {
 	try {
-		const c = d as BlockDevice & { close?: () => void; store?: { close?: () => Promise<void> } | null };
-		if (typeof c.close === "function") c.close();
+		const c = d as BlockDevice & { close?: () => void | Promise<void>; store?: { close?: () => Promise<void> } | null };
+		if (typeof c.close === "function") await c.close();
 		else await c.store?.close?.();
 	} catch {}
 }
@@ -272,20 +298,42 @@ export async function buildDisks(items: ReadonlyArray<BlockDevice | DiskSpec>, r
 }
 
 /** Build the network device of a spec; `tunnel` is the spec's `tailscale` (or a worker's RemoteTunnel), built by the caller. */
-export function buildNet(spec: NetSpec, registry: DeviceRegistry | undefined, ctx: Omit<DeviceContext, "index">, tunnel?: NetTunnel): NetStack | undefined {
+export function buildNet(
+	spec: NetSpec,
+	registry: DeviceRegistry | undefined,
+	ctx: Omit<DeviceContext, "index">,
+	tunnel?: NetTunnel,
+	wrapBackend?: (inner: NetBackend) => NetBackend,
+): NetStack | undefined {
 	checkVersion(spec, "net");
 	const make = registry?.backends[spec.backend.kind] as ((s: NetBackendSpec, c: DeviceContext) => NetBackend) | undefined;
 	try {
 		if (!make) throw new BootError("support", `network backend "${spec.backend.kind}" is not available on this platform`);
 		if (spec.tailscale && !tunnel) throw new BootError("support", "net.tailscale: this platform cannot load the Tailscale client (Platform.tailscale)");
+		if (spec.iroh && !wrapBackend) throw new BootError("support", "net.iroh: no irohLoader was supplied to createKernel");
 		const inner = make(spec.backend, { ...ctx, index: 0 });
 		const routes = spec.backend.kind === "wisp" ? spec.backend.routes : undefined;
-		const backend = routes && Object.keys(routes).length ? fetchRoutes(inner, routes, { log: ctx.log }) : inner;
+		let backend: NetBackend = routes && Object.keys(routes).length ? fetchRoutes(inner, routes, { log: ctx.log }) : inner;
+		if (wrapBackend) backend = wrapBackend(backend);
 		return new NetStack({ backend, tunnel, hostLoopback: spec.hostLoopback, mtu: spec.mtu, mac: spec.mac, log: ctx.log });
 	} catch (e) {
 		if (!spec.optional) throw e;
 		ctx.log(`[host] network left out: ${(e as Error)?.message ?? e}`);
 		return undefined;
+	}
+}
+
+export async function startIroh(
+	loader: IrohLoader | undefined,
+	spec: IrohSpec,
+	onEvent: ((e: IrohEvent) => void) | undefined,
+	log: (msg: string) => void,
+): Promise<IrohTransport> {
+	if (!loader) throw new BootError("support", "net.iroh: no irohLoader was supplied to createKernel");
+	try {
+		return await loader(spec, { onEvent, log });
+	} catch (e) {
+		throw e instanceof BootError ? e : new BootError("boot", `net.iroh: ${(e as Error)?.message ?? e}`, { cause: e });
 	}
 }
 

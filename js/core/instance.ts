@@ -20,18 +20,19 @@ import type { GpuBackend, VirtioGpuStats } from "./virtio-gpu.ts";
 import { attachOn, connectOn, execOn, spawnOn, ttySessions, watchDefaultUser, type AttachOptions, type ConnectOptions, type ExecOptions, type ExecResult, type GuestSocket, type PipeOptions, type Pty, type PtyOptions, type Subprocess, type TtySessionSnapshot } from "./tty.ts";
 import { fetchOver } from "./http.ts";
 import { CommandTable, parseCommands, type CommandsOption, type HostCommand } from "./commands.ts";
-import { MountTable, parseMounts, snapshotMountMismatch, type FsSource, type Mount, type MountOptions, type MountsOption } from "./mounts.ts";
+import { MountTable, parseMounts, snapshotMountMismatch, type FsSource, type Mount, type MountOptions, type MountsOption, type MountsSnapshot } from "./mounts.ts";
 import type { GlHost, GlModuleSource, GlOption } from "./gl.ts";
 import type { VkHost, VkOption, VkPlatform } from "./vk.ts";
 import type { VaHost, VaOption } from "./va.ts";
 import { Kernel, bundledBoot, moduleIsMemory64, type ExitResult, type KernelStats, type MemoryStage, type NetDevice } from "./kernel.ts";
 import { BootError, kernelFetchOf, loadBytes, loadKernelModule, type BytesSource, type DownloadProgress, type FetchInit, type KernelSource } from "./load.ts";
 import { NetStack, type NetBackend, type NetStats, type NetTunnel } from "./net.ts";
+import { createIrohOverlayBackend, IrohHostBridge, type IrohEvent, type IrohLoader, type IrohTransport, type IrohWorkerOverlay } from "./net-iroh.ts";
 import type { TailscaleClient, TailscaleEvent } from "./tailscale/client.ts";
-import { buildNet, isNetSpec, startTailscale, type DeviceRegistry, type DiskSpec, type NetSpec, type SkippedDisk } from "./devices.ts";
-import { openDisks, type DistroInfo, type DistroSource } from "./distro.ts";
+import { buildNet, isNetSpec, startIroh, startTailscale, type DeviceRegistry, type DiskSpec, type NetSpec, type SkippedDisk } from "./devices.ts";
+import { openDisks, type DistroDisk, type DistroInfo, type DistroSource } from "./distro.ts";
 import { ConsoleOutput } from "./output.ts";
-import { snapshotCpuMismatch, type KernelSnapshot, type SnapshotOptions } from "./snapshot.ts";
+import { isKernelSnapshot, isSnapshotSource, openSnapshotSource, parseSnapshotHeader, snapshotCpuMismatch, type KernelSnapshot, type OpenSnapshotOptions, type OpenedSnapshotSource, type RestoreSource, type SnapshotHeader, type SnapshotOptions } from "./snapshot.ts";
 import type { WorkerEndpoint } from "./worker-protocol.ts";
 import type { KernelTransport } from "./worker-shared.ts";
 
@@ -54,7 +55,8 @@ export type BootProgress =
 export interface CreateKernelOptions {
 	/**
 	 * Resume a snapshot (KernelInstance.snapshot()) instead of booting: the
-	 * same kernel build; initrd, cmdline and memoryMiB are ignored. In
+	 * same kernel build; initrd, cmdline, memoryMiB and codeCacheMiB are
+	 * ignored. In
 	 * worker mode the memory is copied to the worker (see
 	 * WorkerOption.transferRestore). `disks` must be the snapshot's disks,
 	 * unchanged since it was taken, or CowDisks over the same base images if
@@ -73,7 +75,7 @@ export interface CreateKernelOptions {
 	 * mounted as at boot. `cpus` defaults to the snapshot's CPU count, and
 	 * another count rejects (every task resumes on the CPU it ran on).
 	 */
-	restore?: KernelSnapshot;
+	restore?: RestoreSource;
 	/**
 	 * The kernel: a URL (a path or file: URL on Node), bytes, a Response or
 	 * a compiled WebAssembly.Module. Default: the bundled kernel
@@ -161,7 +163,8 @@ export interface CreateKernelOptions {
 	/**
 	 * Network: a NetBackend (wrapped in a NetStack), a NetStack, any
 	 * NetDevice, or a spec ({ kind: "net", backend: { kind: "direct" } } on
-	 * Node, or { kind: "wisp", servers }). Default: none (the guest has no
+	 * Node, or { kind: "wisp", servers }, or { kind: "offline" }: a device that
+	 * reaches nothing, e.g. to restore a snapshot taken with a network). Default: none (the guest has no
 	 * eth0). The instance closes it (and its backend) when the kernel exits.
 	 * Worker mode takes a spec only. A spec's `tailscale` joins a tailnet
 	 * (Tailscale's code loads only then; its events go to onTailscale).
@@ -173,8 +176,14 @@ export interface CreateKernelOptions {
 	 * node's keys), "authurl" (interactive login: open it), "status".
 	 */
 	onTailscale?: (event: TailscaleEvent) => void;
+	/** Lazy loader that creates an IrohTransport when `net.iroh` is configured. */
+	irohLoader?: IrohLoader;
+	/** Status and error events emitted by the `net.iroh` transport. */
+	onIroh?: (event: IrohEvent) => void;
 	/** @internal A tunnel for a `net` spec (a kernel worker's RemoteTunnel, whose Tailscale node runs on the owner). */
 	netTunnel?: NetTunnel;
+	/** @internal Wraps the NetBackend built from a `net` spec (used by worker-serve for Iroh overlay). */
+	wrapNetBackend?: (inner: NetBackend) => NetBackend;
 	/** A disk built from a spec failed to save a flush (e.g. QuotaExceededError; the guest gets EIO for it). */
 	onDiskError?: (index: number, error: unknown) => void;
 	/**
@@ -193,6 +202,18 @@ export interface CreateKernelOptions {
 	 * bundled initramfs keeps Linux's default (on).
 	 */
 	aslr?: boolean;
+	/**
+	 * The most kwemu's caches of decoded and compiled guest code may
+	 * grow to, in MiB per guest CPU: a whole number from 11 to 24, which
+	 * appends `kw.cache=` to the command line. Default: the kernel's, 24
+	 * unless the guest's memory is small for its CPUs. They start at 11,
+	 * and a CPU whose program keeps compiling code they have just dropped
+	 * (a compiler) takes the rest; 11 keeps them as they start. The memory
+	 * is part of the guest's (`memoryMiB`), which uses it for files and
+	 * programs until a CPU grows; a CPU that grew also keeps more compiled
+	 * code in the host (docs/1.sdk/16.options.md, Code cache).
+	 */
+	codeCacheMiB?: number;
 	/**
 	 * CPUs to give an SMP kernel (a kernel built with CONFIG_SMP; kernel.md,
 	 * SMP): each runs in its own thread on a shared memory, so it needs a
@@ -424,6 +445,8 @@ export interface VsockOption {
 		onInit?: (guestCid: number, rxMax: number) => void;
 		/** @internal Worker mode: the connections (`guestPort:hostPort`) a restored kernel keeps, its owner's host file systems'. */
 		keep?: readonly string[];
+		/** @internal Worker mode: restore host file systems on the owner thread after snapshot integrity verification, returning connections to keep. */
+		restoreMounts?: (mounts: MountsSnapshot, signal?: AbortSignal) => Promise<readonly string[]>;
 	};
 }
 
@@ -541,6 +564,8 @@ export interface Platform {
 	vk?: () => VkPlatform;
 	/** The Tailscale client (`net.tailscale`), imported on demand (tailscale-load.ts); the entries have it, the kernel workers not (it runs on the owner). */
 	tailscale?: () => Promise<typeof import("./tailscale/client.ts")>;
+	/** Optional OPFS snapshot file opener override (used by openSnapshotSource). */
+	openOpfs?: OpenSnapshotOptions["openOpfs"];
 }
 
 /**
@@ -717,6 +742,8 @@ export interface KernelHandle {
 	readonly va: VaHost | undefined;
 	/** With `net.tailscale`: the guest's Tailscale node (status(), resolve(), logout()); on this thread in both modes, closed at exit. */
 	readonly tailscale: TailscaleClient | undefined;
+	/** The guest's Iroh transport when `net.iroh` is configured, on this thread in both modes and closed at exit. */
+	readonly iroh: IrohTransport | undefined;
 }
 
 /** The serial option's `attach`: backend i to slot i (one that cannot be attached is logged). */
@@ -744,11 +771,28 @@ function swapArgs(opts: Pick<CreateKernelOptions, "zram" | "zswap">): string {
 	return zram ? ` kw.zram=${zram}` : zswap ? ` zswap.enabled=1 kw.swapfile=${zswap}` : "";
 }
 
+/** The sizes `kw.cache=` takes (the kernel's KW_CPU_SIZE and KW_CPU_SIZE_MAX, in MiB). */
+const CODE_CACHE_MIB = { min: 11, max: 24 };
+
+/** The command line's argument for CreateKernelOptions.codeCacheMiB, or "" for the kernel's default. */
+function codeCacheArg(mib: number | undefined): string {
+	if (mib === undefined) return "";
+	if (!Number.isInteger(mib) || mib < CODE_CACHE_MIB.min || mib > CODE_CACHE_MIB.max)
+		throw new BootError("boot", `codeCacheMiB: ${mib} is not a whole number from ${CODE_CACHE_MIB.min} to ${CODE_CACHE_MIB.max}`);
+	return ` kw.cache=${mib}`;
+}
+
+/** `cmdline` with `arg` (led by a space) as its last kernel argument: what follows a ` -- ` is init's, and the kernel does not parse it. */
+function kernelArg(cmdline: string, arg: string): string {
+	const init = arg ? /(?:^|\s)--(?:\s|$)/.exec(cmdline) : null;
+	return init ? `${cmdline.slice(0, init.index)}${arg} ${cmdline.slice(init.index).trimStart()}` : cmdline + arg;
+}
+
 /** Close a disk built from a spec: its close() (OpfsDisk, DistroDisk, FileDisk) or its store's (a CowDisk). */
 async function closeDisk(d: BlockDevice): Promise<void> {
 	try {
-		const c = d as BlockDevice & { close?: () => void; store?: { close?: () => Promise<void> } | null };
-		if (typeof c.close === "function") c.close();
+		const c = d as BlockDevice & { close?: () => void | Promise<void>; store?: { close?: () => Promise<void> } | null };
+		if (typeof c.close === "function") await c.close();
 		else await c.store?.close?.();
 	} catch {}
 }
@@ -772,6 +816,7 @@ export class KernelInstance implements KernelHandle {
 	skippedDisks: SkippedDisk[] = [];
 	/** Disks built from specs: the instance closes them at exit. */
 	#owned: BlockDevice[] = [];
+	#disksClosed: Promise<void> | undefined;
 	/** Settles when the kernel exits: halt (power off 0, halt 1, restart 2), panic 253, trap 254, fatal 255, or stop(). */
 	readonly exited: Promise<ExitResult>;
 	#out: ConsoleOutput;
@@ -790,6 +835,7 @@ export class KernelInstance implements KernelHandle {
 	#vk: VkHost | undefined;
 	#va: VaHost | undefined;
 	#tailscale: TailscaleClient | undefined;
+	#iroh: IrohHostBridge | undefined;
 
 	/** @internal Use createKernel(). */
 	constructor(kernel: Kernel, module: WebAssembly.Module, cmdline: string, net: NetDevice | undefined, compileMs: number) {
@@ -814,8 +860,9 @@ export class KernelInstance implements KernelHandle {
 			else this.#usb?.shutdown();
 			this.#closeNet();
 			void this.#tailscale?.close();
+			void this.#iroh?.close();
 			this.#out.close();
-			void this.#closeDisks();
+			void this.closeOwnedDisks();
 			return res;
 		});
 	}
@@ -841,7 +888,7 @@ export class KernelInstance implements KernelHandle {
 	 * serve the snapshot's mounts again and tell the kernel to keep their
 	 * connections. Returns the mounts to mount once it runs.
 	 */
-	async restoreMounts(snap: KernelSnapshot, list: ReturnType<typeof parseMounts>): Promise<ReturnType<typeof parseMounts>> {
+	async restoreMounts(snap: Pick<KernelSnapshot, "devices">, list: ReturnType<typeof parseMounts>): Promise<ReturnType<typeof parseMounts>> {
 		const { keep, rest } = await this.#mounts.restore(snap.devices?.vsock?.mounts, list);
 		this.kernel.vsock.keep = keep;
 		return rest;
@@ -877,6 +924,17 @@ export class KernelInstance implements KernelHandle {
 	/** With `net.tailscale`: the guest's Tailscale node, or undefined. */
 	get tailscale(): TailscaleClient | undefined {
 		return this.#tailscale;
+	}
+
+	/** @internal The Iroh bridge of `net.iroh`, closed at exit. */
+	attachIroh(iroh: IrohHostBridge | undefined): void {
+		this.#iroh = iroh;
+		if (iroh && this.kernel.result) void iroh.close();
+	}
+
+	/** The guest's Iroh transport when `net.iroh` is configured, or undefined. */
+	get iroh(): IrohTransport | undefined {
+		return this.#iroh?.transport;
 	}
 
 	/** @internal createKernel's `vk`, once the kernel runs. */
@@ -1018,6 +1076,11 @@ export class KernelInstance implements KernelHandle {
 		await Promise.all(this.kernel.block.disks.map((d) => d.saving?.catch(() => {})));
 	}
 
+	/** @internal Close disks owned by this instance once saves settle (idempotent). */
+	closeOwnedDisks(): Promise<void> {
+		return (this.#disksClosed ??= this.#closeDisks());
+	}
+
 	async #closeDisks(): Promise<void> {
 		await this.settled();
 		for (const d of this.#owned) await closeDisk(d);
@@ -1079,16 +1142,18 @@ export class KernelInstance implements KernelHandle {
 	 * the CowDisks it is given, over the same base. `stop: true` stops the kernel right
 	 * after the copy (no clean shutdown), the usual way to suspend a machine
 	 * with disks. The devices' host state is saved (display, input, sound,
-	 * shm exports, the network's MAC); vsock sessions and TCP connections
+	 * shm exports, the network's MAC and its backend's names, such as Wisp's
+	 * fake addresses); vsock sessions and TCP connections
 	 * are not (a restored guest's ends are reset), but detachable terminal
 	 * sessions survive in the guest and are listed in `ttys` for attach(). Host file systems are:
 	 * each mount's 9p session and the guest's open files on it (not the
 	 * files themselves; restore with the same `mounts`). Rejects while a
-	 * mount or unmount runs, or when a 9p request is in flight at the
-	 * snapshot point. `commit` stores the snapshot while the kernel waits
-	 * at that point, and the kernel stops only once it succeeded (with
-	 * `hold`, or waits on there until told to stop or go on); if it fails
-	 * the guest goes on (SnapshotOptions, SnapshotCommitError).
+	 * mount or unmount runs, or when a 9p request is still in flight at the
+	 * snapshot point after a few tries (Kernel.snapshot()). `commit` stores
+	 * the snapshot while the kernel waits at that point, and the kernel
+	 * stops only once it succeeded (with `hold`, or waits on there until
+	 * told to stop or go on); if it fails the guest goes on
+	 * (SnapshotOptions, SnapshotCommitError).
 	 */
 	snapshot(opts: SnapshotOptions = {}): Promise<KernelSnapshot> {
 		const why = this.#mounts.snapshotBlocker();
@@ -1231,19 +1296,80 @@ interface BootContext {
 	log: (msg: string) => void;
 }
 
+/** @internal Pre-opened resources started while the kernel module downloaded/compiled (worker "prepare"). */
+export interface PreparedBoot {
+	disks?: Promise<{ distro?: { disk: DistroDisk; owned: boolean }; disks: BlockDevice[]; skipped: SkippedDisk[] }>;
+	hasDistro?: boolean;
+	snapshot?: Promise<OpenedSnapshotSource>;
+	/** Called once the kernel WebAssembly.Module is available (resolves lazy bundled templates in pre-opened disks). */
+	onModule?: (module: WebAssembly.Module) => void;
+	/** Called if loading/compiling the kernel module fails before disks are awaited. */
+	onModuleError?: (err: unknown) => void;
+}
+
+const CLOSE_PREPARED_TIMEOUT_MS = 2000;
+
+/** @internal Clean up pre-opened or in-flight boot resources before reporting boot failure. */
+export async function closePrepared(
+	prepared: PreparedBoot | undefined,
+	opened: OpenedSnapshotSource | undefined,
+	openedP: Promise<OpenedSnapshotSource> | undefined,
+	err?: unknown,
+): Promise<void> {
+	prepared?.onModuleError?.(err ?? new Error("aborted"));
+	const tasks: Promise<unknown>[] = [];
+	if (opened) tasks.push(opened.close().catch(() => {}));
+	const snapP = openedP ?? (opened ? undefined : prepared?.snapshot);
+	if (snapP) tasks.push(snapP.then((o) => o.close().catch(() => {}), () => {}));
+	if (prepared?.disks) {
+		tasks.push(prepared.disks.then(async (res) => {
+			if (res.distro?.owned) {
+				try { res.distro.disk.close(); } catch {}
+			}
+			await Promise.all(res.disks.map((d) => closeDisk(d)));
+		}, () => {}));
+	}
+	if (!tasks.length) return;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	await Promise.race([
+		Promise.all(tasks),
+		new Promise<void>((r) => {
+			timer = setTimeout(r, CLOSE_PREPARED_TIMEOUT_MS);
+			(timer as { unref?: () => void }).unref?.();
+		}),
+	]);
+	clearTimeout(timer);
+}
+
 /** Normalize boot options and check the snapshot before preparing any devices. */
 export function prepareKernelBoot<T extends CreateKernelOptions>(opts: T): BootContext & { options: T } {
 	if (typeof WebAssembly !== "object" || typeof WebAssembly.Suspending !== "function" || typeof WebAssembly.promising !== "function")
 		throw new BootError("support", "This engine has no JSPI (WebAssembly.Suspending / WebAssembly.promising), which the kernel needs");
 	swapArgs(opts); // zram and zswap together reject before anything is built
+	codeCacheArg(opts.codeCacheMiB); // and so does a size the kernel does not take
 	const restoring = opts.restore;
-	// transferRestore hands a snapshot's memory to one restore: detached, or left empty when shared.
-	if (restoring && !restoring.memory.byteLength && !restoring.memory.buffer.byteLength)
-		throw new BootError("boot", "snapshot: its memory is empty (transferRestore gave it to an earlier restore)");
+	let meta: Pick<KernelSnapshot | SnapshotHeader, "cpus" | "devices"> | undefined;
 	if (restoring) {
+		if (isKernelSnapshot(restoring)) {
+			// transferRestore hands a snapshot's memory to one restore: detached, or left empty when shared.
+			if (!restoring.memory.byteLength && !restoring.memory.buffer.byteLength)
+				throw new BootError("boot", "snapshot: its memory is empty (transferRestore gave it to an earlier restore)");
+			meta = restoring;
+		} else if (restoring instanceof Uint8Array || restoring instanceof ArrayBuffer) {
+			const view = restoring instanceof Uint8Array ? restoring : new Uint8Array(restoring);
+			try {
+				meta = parseSnapshotHeader(view);
+			} catch (e) {
+				throw new BootError("boot", `snapshot: ${(e as Error).message}`, { cause: e });
+			}
+		} else if (!isSnapshotSource(restoring)) {
+			throw new BootError("boot", "snapshot: invalid restore source");
+		}
+	}
+	if (meta) {
 		// A snapshot of an SMP machine boots the SMP kernel with its CPUs, unless told otherwise.
-		if (opts.cpus === undefined) opts = { ...opts, cpus: restoring.cpus ?? 1 };
-		const why = snapshotCpuMismatch(restoring, Math.max(1, Math.floor(opts.cpus ?? 1)));
+		if (opts.cpus === undefined) opts = { ...opts, cpus: meta.cpus ?? 1 };
+		const why = snapshotCpuMismatch(meta, Math.max(1, Math.floor(opts.cpus ?? 1)));
 		if (why) throw new BootError("boot", `snapshot: ${why}`);
 	}
 	const { onProgress } = opts;
@@ -1252,11 +1378,11 @@ export function prepareKernelBoot<T extends CreateKernelOptions>(opts: T): BootC
 	const raw = typeof vopt === "object" ? vopt.raw : undefined;
 	const mounts = parseMounts(opts.mounts, !!vopt && !raw);
 	const commands = parseCommands(opts.commands, !!vopt && !raw);
-	const savedMounts = opts.restore?.devices?.vsock?.mounts;
-	// The worker's kernel (raw) resumes them with the connections its owner serves them on (keep).
-	if (savedMounts?.mounts.length && raw && !raw.keep)
-		throw new BootError("boot", `snapshot: it has host file systems (${savedMounts.mounts.map((m) => m.path).join(", ")}), which do not resume with vsock.raw`);
-	const mountsWhy = opts.restore && !raw && snapshotMountMismatch(savedMounts, mounts);
+	const savedMounts = meta?.devices?.vsock?.mounts;
+	// The worker's kernel (raw) resumes them with the connections its owner serves them on (keep or restoreMounts).
+	if (Array.isArray(savedMounts?.mounts) && savedMounts.mounts.length && raw && !raw.keep && !raw.restoreMounts)
+		throw new BootError("boot", `snapshot: it has host file systems (${savedMounts.mounts.map((m) => m?.path ?? "?").join(", ")}), which do not resume with vsock.raw`);
+	const mountsWhy = meta && !raw && snapshotMountMismatch(savedMounts, mounts);
 	if (mountsWhy) throw new BootError("boot", `snapshot: ${mountsWhy}`);
 	return { options: opts, vopt, raw, mounts, commands, progress, log: opts.log ?? ((m) => console.error(m)) };
 }
@@ -1265,10 +1391,18 @@ export function prepareKernelBoot<T extends CreateKernelOptions>(opts: T): BootC
 export async function bootWorkerKernel(
 	platform: Omit<Platform, "spawnWorker" | "glModule" | "vk">,
 	options: Omit<CreateKernelOptions, "gl" | "vk" | "va" | "mounts" | "commands">,
+	prepared?: PreparedBoot,
 ): Promise<KernelInstance> {
-	const { options: opts, ...context } = prepareKernelBoot(options);
-	await prepareCamera(opts.camera, context.log);
-	return bootLocalKernel(platform, opts, context);
+	let opts: Omit<CreateKernelOptions, "gl" | "vk" | "va" | "mounts" | "commands">;
+	let context: BootContext;
+	try {
+		({ options: opts, ...context } = prepareKernelBoot(options));
+		await prepareCamera(opts.camera, context.log);
+	} catch (e) {
+		await closePrepared(prepared, undefined, prepared?.snapshot, e);
+		throw e;
+	}
+	return bootLocalKernel(platform, opts, context, undefined, prepared);
 }
 
 interface InlineGraphics {
@@ -1281,48 +1415,149 @@ interface InlineGraphics {
 export async function bootLocalKernel(
 	platform: Platform, opts: CreateKernelOptions,
 	{ vopt, raw, mounts, commands, progress, log }: BootContext, graphics?: InlineGraphics,
+	prepared?: PreparedBoot,
 ): Promise<KernelInstance> {
 	const { signal } = opts;
 	const loadOpts = { signal, readFile: platform.readFile, onProgress: progress };
+	const snapOpenOpts = { signal, readFile: platform.readFile, openOpfs: platform.openOpfs };
+	const localSnapAbort = !prepared?.snapshot && opts.restore && isSnapshotSource(opts.restore) ? new AbortController() : undefined;
+	const localSnapOpenOpts = localSnapAbort
+		? { ...snapOpenOpts, signal: signal ? AbortSignal.any([signal, localSnapAbort.signal]) : localSnapAbort.signal }
+		: snapOpenOpts;
+
+	const kernelSource = opts.kernel ?? platform.defaultKernel();
+	let opened: OpenedSnapshotSource | undefined;
+	let openedP: Promise<OpenedSnapshotSource> | undefined = prepared?.snapshot;
+	if (!openedP && opts.restore && isSnapshotSource(opts.restore)) {
+		openedP = openSnapshotSource(opts.restore, localSnapOpenOpts);
+	}
+	// If cpus was not specified and restore is a streaming source, parse its header first so we know whether to compile SMP.
+	if (openedP && opts.cpus === undefined && !(kernelSource instanceof WebAssembly.Module)) {
+		try {
+			opened = await openedP;
+			openedP = undefined;
+		} catch (e) {
+			openedP = undefined;
+			await closePrepared(prepared, opened, undefined, e);
+			throw e instanceof BootError ? e : new BootError("boot", `snapshot: ${(e as Error)?.message ?? e}`, { cause: e });
+		}
+		opts = { ...opts, cpus: opened.header.cpus };
+	}
 
 	const t0 = performance.now();
-	const kernelSource = opts.kernel ?? platform.defaultKernel();
 	if (!(kernelSource instanceof WebAssembly.Module)) progress({ stage: "compile" });
-	const [module, initrdBytes] = await Promise.all([
-		loadKernelModule(kernelSource, { ...loadOpts, what: "kernel", smp: (opts.cpus ?? 1) > 1, fetch: kernelFetchOf(opts) }),
-		opts.initrd == null ? opts.initrd : loadBytes(opts.initrd, { ...loadOpts, what: "initrd" }),
-	]);
+	let module: WebAssembly.Module;
+	let initrdBytes: Uint8Array | null | undefined;
+	try {
+		const snapStep = openedP
+			? openedP.then(
+				(o) => { opened = o; openedP = undefined; return o; },
+				(e) => {
+					openedP = undefined;
+					throw e instanceof BootError ? e : new BootError("boot", `snapshot: ${(e as Error)?.message ?? e}`, { cause: e });
+				},
+			)
+			: Promise.resolve(undefined);
+		const [mod, initrdRes] = await Promise.all([
+			loadKernelModule(kernelSource, { ...loadOpts, what: "kernel", smp: (opts.cpus ?? 1) > 1, fetch: kernelFetchOf(opts) }),
+			opts.initrd == null ? opts.initrd : loadBytes(opts.initrd, { ...loadOpts, what: "initrd" }),
+			snapStep,
+		]);
+		module = mod;
+		initrdBytes = initrdRes;
+		prepared?.onModule?.(module);
+	} catch (e) {
+		localSnapAbort?.abort(e);
+		await closePrepared(prepared, opened, openedP, e);
+		throw e instanceof BootError ? e : new BootError("boot", (e as Error)?.message ?? String(e), { cause: e });
+	}
 	const compileMs = kernelSource instanceof WebAssembly.Module ? 0 : performance.now() - t0;
 	if (!(kernelSource instanceof WebAssembly.Module)) progress({ stage: "compiled", ms: compileMs, memory64: moduleIsMemory64(module) });
-	if (signal?.aborted) throw new BootError("download", "aborted", { cause: signal.reason });
+	if (signal?.aborted) {
+		await closePrepared(prepared, opened, undefined, signal.reason);
+		throw new BootError("download", "aborted", { cause: signal.reason });
+	}
+
+	if (opened) {
+		if (opts.cpus === undefined) opts = { ...opts, cpus: opened.header.cpus };
+		const cpuWhy = snapshotCpuMismatch(opened.header, Math.max(1, Math.floor(opts.cpus ?? 1)));
+		if (cpuWhy) {
+			await closePrepared(prepared, opened, undefined);
+			throw new BootError("boot", `snapshot: ${cpuWhy}`);
+		}
+		const savedMounts = opened.header.devices?.vsock?.mounts;
+		if (Array.isArray(savedMounts?.mounts) && savedMounts.mounts.length && raw && !raw.keep && !raw.restoreMounts) {
+			await closePrepared(prepared, opened, undefined);
+			throw new BootError("boot", `snapshot: it has host file systems (${savedMounts.mounts.map((m) => m?.path ?? "?").join(", ")}), which do not resume with vsock.raw`);
+		}
+		const mountsWhy = !raw && snapshotMountMismatch(savedMounts, mounts);
+		if (mountsWhy) {
+			await closePrepared(prepared, opened, undefined);
+			throw new BootError("boot", `snapshot: ${mountsWhy}`);
+		}
+	}
 
 	const bundled = bundledBoot(module);
 	const initrd = initrdBytes === undefined ? bundled.initrd ?? null : initrdBytes;
 	const devCtx = { module, log, onDiskError: (i: number, e: unknown) => { try { opts.onDiskError?.(i, e); } catch {} } };
-	if (opts.distro !== undefined && !initrd && opts.cmdline === undefined && !opts.restore)
+	if ((opts.distro !== undefined || prepared?.hasDistro) && !initrd && opts.cmdline === undefined && !opts.restore && !opened) {
+		await closePrepared(prepared, opened, undefined);
 		throw new BootError("boot", "distro: the kernel has no initramfs to mount it (use the bundled kernel, unkernel.wasm, or pass initrd or cmdline)");
+	}
 	const items = opts.disks ?? [];
-	const { distro, ...built } = await openDisks(opts.distro, items, platform.devices, devCtx, platform.distroSpec);
+	let distro: { disk: DistroDisk; owned: boolean } | undefined;
+	let built: { disks: BlockDevice[]; skipped: SkippedDisk[] };
+	try {
+		const res = prepared?.disks
+			? await prepared.disks
+			: await openDisks(opts.distro, items, platform.devices, devCtx, platform.distroSpec);
+		distro = res.distro;
+		built = { disks: res.disks, skipped: res.skipped };
+	} catch (e) {
+		if (opened) await opened.close().catch(() => {});
+		throw e;
+	}
 	const { skipped } = built;
 	const owned = built.disks.filter((d) => !items.includes(d));
 	if (distro?.owned) owned.push(distro.disk);
 	const disks = distro ? [distro.disk, ...built.disks] : built.disks;
 	if (disks.length > MAX_DEVS) {
 		await Promise.all(owned.map(closeDisk));
+		if (opened) await opened.close().catch(() => {});
 		throw new BootError("boot", `disks: ${disks.length} disks${distro ? " (the distro image included)" : ""}, and the kernel takes at most ${MAX_DEVS}`);
 	}
-	const cmdline = (opts.cmdline ?? (initrdBytes === undefined && bundled.initrd && bundled.cmdline ? bundled.cmdline
+	const initArgs = (opts.cmdline ?? (initrdBytes === undefined && bundled.initrd && bundled.cmdline ? bundled.cmdline
 		: disks.length && !initrd ? "console=hvc0 root=/dev/wda rw" : "console=hvc0 rdinit=/init")) + swapArgs(opts)
 		+ (opts.aslr ? " kw.aslr=1" : "");
+	const cmdline = kernelArg(initArgs, codeCacheArg(opts.codeCacheMiB));
 
 	let tailscale: TailscaleClient | undefined;
+	let irohBridge: IrohHostBridge | undefined;
 	let net: NetDevice | undefined;
 	try {
 		if (isNetSpec(opts.net) && opts.net.tailscale && !opts.netTunnel) tailscale = await startTailscale(platform.tailscale, opts.net.tailscale, opts.onTailscale, log);
-		net = !opts.net ? undefined : isNetSpec(opts.net) ? buildNet(opts.net, platform.devices, devCtx, opts.netTunnel ?? tailscale)
+		let wrapBackend = opts.wrapNetBackend;
+		if (isNetSpec(opts.net) && opts.net.iroh && !wrapBackend) {
+			const irohSpec = opts.net.iroh;
+			const transport = await startIroh(opts.irohLoader, irohSpec, opts.onIroh, log);
+			let overlay: IrohWorkerOverlay | undefined;
+			irohBridge = new IrohHostBridge(transport, (m) => overlay?.handleMessage(m), log);
+			wrapBackend = (inner) => {
+				overlay = createIrohOverlayBackend(inner, irohSpec, (m) => irohBridge?.receive(m), { log });
+				return overlay;
+			};
+		}
+		net = !opts.net ? undefined : isNetSpec(opts.net) ? buildNet(opts.net, platform.devices, devCtx, opts.netTunnel ?? tailscale, wrapBackend)
 			: isBackend(opts.net) ? new NetStack({ backend: opts.net, log: opts.log }) : opts.net;
+		if (!net && irohBridge) {
+			void irohBridge.close();
+			irohBridge = undefined;
+		}
 	} catch (e) {
 		void tailscale?.close();
+		void irohBridge?.close();
+		await Promise.all(owned.map(closeDisk));
+		if (opened) await opened.close().catch(() => {});
 		throw e;
 	}
 
@@ -1355,6 +1590,8 @@ export async function bootLocalKernel(
 	let started!: () => void;
 	const startedP = new Promise<void>((r) => (started = r));
 	let kernel!: Kernel;
+	let rest = mounts;
+	const restoreTarget = opened ?? (opts.restore && isKernelSnapshot(opts.restore) ? opts.restore : undefined);
 	// From here a failure ends the Tailscale node too: before the instance exists through this catch, after it through its exit.
 	try {
 		kernel = new Kernel({
@@ -1370,7 +1607,22 @@ export async function bootLocalKernel(
 			flushOutput: opts.flushOutput,
 			profile: opts.profile === true ? {} : opts.profile || undefined,
 			spawnSampler: platform.spawnSampler,
-			restore: opts.restore,
+			restore: restoreTarget,
+			openSnapshotOpts: snapOpenOpts,
+			onRestoreVerified: async (meta, sig) => {
+				const savedMounts = meta.devices?.vsock?.mounts;
+				if (!Array.isArray(savedMounts?.mounts) || !savedMounts.mounts.length) return;
+				if (vsock) {
+					try {
+						rest = await instance!.restoreMounts(meta, mounts);
+					} catch (e) {
+						throw new BootError("boot", `snapshot: host file systems: ${(e as Error).message}`, { cause: e });
+					}
+				} else if (raw?.restoreMounts && !raw.keep) {
+					const keep = await raw.restoreMounts(savedMounts, sig);
+					kernel.vsock.keep = new Set(keep);
+				}
+			},
 			display: opts.display ?? (opts.gpu ? true : undefined),
 			onDisplay: opts.onDisplay,
 			onInput: opts.onInput,
@@ -1407,9 +1659,13 @@ export async function bootLocalKernel(
 		instance = new KernelInstance(kernel, module, cmdline, net, compileMs);
 	} catch (e) {
 		void tailscale?.close();
+		void irohBridge?.close();
+		await Promise.all(owned.map(closeDisk));
+		if (opened) await opened.close().catch(() => {});
 		throw e;
 	}
 	instance.attachTailscale(tailscale);
+	instance.attachIroh(irohBridge);
 	if (vsock) instance.attachVsock(vsock);
 	if (vsock && distro) watchDefaultUser(vsock, log);
 	instance.attachSerial(serialHost);
@@ -1427,15 +1683,7 @@ export async function bootLocalKernel(
 	instance.own(owned);
 	if (opts.consoleSize) kernel.setConsoleSize(opts.consoleSize.cols, opts.consoleSize.rows);
 	if (raw?.keep) kernel.vsock.keep = new Set(raw.keep);
-	let rest = mounts;
-	if (opts.restore && vsock) {
-		try {
-			rest = await instance.restoreMounts(opts.restore, mounts);
-		} catch (e) {
-			instance.stop({ code: 1, reason: (e as Error).message });
-			throw new BootError("boot", `snapshot: host file systems: ${(e as Error).message}`, { cause: e });
-		}
-	}
+	const restoreMeta = opened ? opened.header : (opts.restore && isKernelSnapshot(opts.restore) ? opts.restore : undefined);
 
 	const booting = kernel.boot(signal);
 	// `signal` aborts the boot until createKernel() resolves, and has no effect after.
@@ -1445,22 +1693,35 @@ export async function bootLocalKernel(
 		if (signal.aborted) onAbort();
 		else signal.addEventListener("abort", onAbort, { once: true });
 	});
+	const settleBootFailure = async () => {
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		await Promise.race([
+			Promise.all([booting.catch(() => {}), instance!.closeOwnedDisks()]),
+			new Promise<void>((r) => {
+				timer = setTimeout(r, CLOSE_PREPARED_TIMEOUT_MS);
+				(timer as { unref?: () => void }).unref?.();
+			}),
+		]);
+		clearTimeout(timer);
+	};
 	try {
 		await Promise.race(aborted ? [startedP, booting, aborted] : [startedP, booting]);
 	} catch (e) {
 		const err = e as Error;
 		instance.stop({ code: 1, reason: err.message });
-		throw new BootError(err.name === "MemoryAllocationError" ? "memory" : "boot", err.message, { cause: e });
+		await settleBootFailure();
+		throw e instanceof BootError ? e : new BootError(err.name === "MemoryAllocationError" ? "memory" : "boot", err.message, { cause: e });
 	} finally {
 		if (onAbort) signal!.removeEventListener("abort", onAbort);
 	}
 	booting.catch(() => {});
 	if (signal?.aborted) {
 		instance.stop({ code: 130, reason: "aborted" });
+		await settleBootFailure();
 		throw new BootError("boot", "aborted", { cause: signal.reason });
 	}
 	// A restored guest's virtio-gpu driver read a display size this host does not know: offer the current one.
-	if (opts.restore) kernel.gpu?.displayChanged(true);
+	if (restoreMeta) kernel.gpu?.displayChanged(true);
 	instance.startMounts(rest);
 	instance.startCommands(commands);
 	// The tailnet address in the guest (tailscale0), unless net.tailscale.guestAddress is false or there is no kwtty to set it up.

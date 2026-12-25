@@ -190,7 +190,11 @@ parts that are easy to get wrong.
   before its consistent point rejects. It rejects when a disk cannot be in a
   snapshot, when a task does not park (the error names it), when block,
   net, vsock or shm queues are not empty at that point, or a 9p request
-  is in flight (`VsockDevice.blocker()`), and while a mount or unmount
+  is in flight (`VsockDevice.blocker()`), there and at each of
+  `SNAPSHOT_BUSY_RETRIES` (10) more points, each asked for
+  `SNAPSHOT_BUSY_RETRY_MS` (10 ms) after the kernel next suspends (it
+  resumes every task in between and takes what waits for it; virtio-gpu
+  state that a program holds gets no retry), and while a mount or unmount
   runs (`MountTable.snapshotBlocker()`); mounted host file systems do not
   refuse it, inline or in worker mode (Host file systems below).
   `createKernel({ restore })` checks the CPU count
@@ -310,10 +314,18 @@ parts that are easy to get wrong.
   - serial: the port count and which ports the guest had open, which the
     restore hangs up (no port state; not checked against the restoring
     machine; Serial ports, below).
-  - network: the MAC kwnet got; the restore calls `NetDevice.attach()`
-    again. The stack keeps no state across it: a guest TCP segment of an
-    old flow gets an RST (`NetStack`, no such connection), so a flow ends
-    at its next send; an idle one lingers until the guest's own timeouts.
+  - network: the MAC kwnet got, and the backend's state when it keeps
+    some (`NetBackend.saveState()`, JSON in `network.backend`: Wisp's
+    fake addresses; `fetchRoutes` and `policyBackend` pass it to their
+    inner backend); the restore gives that back
+    (`NetDevice.restoreState()`) and calls `NetDevice.attach()` again. The
+    stack keeps no connection across it: a guest TCP segment of an old
+    flow gets an RST (`NetStack`, no such connection), so a flow ends at
+    its next send; an idle one lingers until the guest's own timeouts.
+    The names do survive: the guest's DNS caches (an app's own, such as a
+    browser's, whose clock is the restored monotonic one) still hold the
+    fake addresses of the run that made the snapshot, and without the map
+    a restored Wisp backend would hand those addresses to other names.
     DHCP and ARP need nothing (fixed addresses and gateway MAC).
   `test/api.test.ts` restores glimmer mid-test (picture, open devices,
   stream, a key) and a machine with network and vsock (old sessions end;
@@ -736,9 +748,13 @@ parts that are easy to get wrong.
   single-producer rings, in order. `SharedServer` is `Kernel.poller`: `wasi.ts` calls
   `poll()` in every monotonic `clock_time_get`, which the kernel reads at
   each slice end just before `wasm_poll_irqs` (kernel.md, IRQs and time),
-  so input lands in the same slice. Idle: `poll_oneoff` calls `idle()`
-  (sets IDLE, then checks the doorbell; the owner bumps the doorbell, then
-  checks IDLE, both seq-cst) and the owner posts one `kick` per idle wait.
+  so input lands in the same slice. On an SMP kernel with more than one
+  CPU the owner also sets the kick bit in CPU 0's pending word after a
+  write while the kernel runs (the worker posts the memory and the word's
+  address, "irq-share"), which ends CPU 0's user code at its next block
+  end. Idle: `poll_oneoff` calls `idle()` (sets IDLE, then checks the
+  doorbell; the owner bumps the doorbell, then checks IDLE, both seq-cst)
+  and the owner posts one `kick` per idle wait.
   Frames: a SharedArrayBuffer per display size, three slots as a
   triple buffer (the worker never touches the front slot). A failed
   allocation falls back to credits. shm reads go through a third ring
@@ -789,10 +805,11 @@ parts that are easy to get wrong.
     `TextDecoder.decode` and `crypto.getRandomValues`. A seqlock over one
     frame buffer forces retries, since the owner converts while the worker
     copies the next frame. The SMP kernel's memory is shared anyway; the
-    owner holds it only for shm reads in place (shm, below). Running the
-    SMP kernel on one CPU to get that on the page's default was not taken:
-    it would change what every one-CPU page runs, for a read the ring now
-    serves in about 1 ms.
+    owner holds it only for shm reads in place (shm, below), and to kick
+    CPU 0 with the shared transport and more than one CPU. Running the SMP
+    kernel on one CPU to get shm reads in place on the page's default was
+    not taken: it would change what every one-CPU page runs, for a read
+    the ring now serves in about 1 ms.
 - vsock in a worker: the protocol (VsockHost) runs on the owner, so
   `WorkerKernel.vsock` is the same object as inline; the worker's kernel
   only passes packets (`bootWorkerKernel` with `vsock: { raw }`), in order.
@@ -965,8 +982,9 @@ parts that are easy to get wrong.
   (`DirectBlocks`), and the host reads and writes
   their memory (block data, pixels, shm pages, PCM) while other CPUs run.
   Every IRQ bit goes through `Kernel.setIrqBits` (`BlockHost.raise()`
-  too): a plain read-modify-write of `wasm_host_irqs` would drop an IPI
-  another CPU sets meanwhile. Copies already guard the APIs that refuse a
+  too), and the owner's kick bit through `Atomics.or` (worker-shared.ts):
+  a plain read-modify-write of `wasm_host_irqs` would drop an IPI another
+  CPU sets meanwhile. Copies already guard the APIs that refuse a
   shared view in browsers (`TextDecoder`, `getRandomValues`, the JIT's
   `WebAssembly.Module`); the device paths hand on copies too (block
   writes gather into a new buffer, PCM chunks and worker frames are
@@ -1539,7 +1557,7 @@ parts that are easy to get wrong.
   `getattr`, `readdir`, `open(path, flags)` returning an `FsFile` (`read`,
   optional `write`, `getattr`, `setattr`, `fsync`, `close`), used for that
   fid's I/O until it is clunked, so it must keep working after the path is
-  renamed or removed (MemoryFs holds the node, nodeFs the FileHandle).
+  renamed or removed (MemoryFs holds the node, nodeFs the fd).
   Optional `create` (returns the file open), `mkdir`, `symlink`,
   `readlink`, `remove`, `rename`, `link` (a hard link: a second name for a
   regular file), `setattr` (by path: chmod, utimes, truncate by name),
@@ -1604,10 +1622,12 @@ parts that are easy to get wrong.
   evaluates it for the size. Computed files are read-only (EACCES) and
   have version 0, so the guest reads them uncached: its cached size can be
   up to 1 s old (metatimeout).
-- nodeFs(dir) (Node only): `node:fs/promises`; lstat, never follows
-  symlinks (they are listed and read as links; the guest resolves them in
-  its own tree), opens with O_NOFOLLOW and O_NONBLOCK and only regular
-  files, one FileHandle per open fid, owners shown as uid and gid 1000
+- nodeFs(dir) (Node only): synchronous `node:fs` on the hot path
+  (lstat, readdir, open/create, positional fd read/write/fstat/close) with
+  async `fsync` and `node:fs/promises` behind SwapLock (link, rename, remove,
+  symlink); never follows symlinks (they are listed and read as links; the
+  guest resolves them in its own tree), opens with O_NOFOLLOW and O_NONBLOCK
+  and only regular files, one fd per open fid, owners shown as uid and gid 1000
   (`FS_DEFAULT_OWNER`, the server's answer for a backend that reports
   none, MemoryFs's too until chowned: the distro images' user may then
   write; root may anyway) and chown
@@ -2320,12 +2340,10 @@ parts that are easy to get wrong.
   kernel.
 - http: only. The connection always goes to the guest's 127.0.0.1 at the
   URL's port (default 80); the hostname goes only into `Host` (`url.host`,
-  so `localhost:8000`; Vite checks it). A caller's `Host` header wins where
-  the platform lets one through.
+  so `localhost:8000`; Vite checks it). A caller's `Host` header wins.
 - One connection per request, `Connection: close`, no redirects followed,
-  `Accept-Encoding: identity` unless the caller set one (browsers drop a
-  caller's, so it is always identity there). Hop-by-hop request headers
-  are dropped and set by the client.
+  `Accept-Encoding: identity` unless the caller set one (the body is not
+  decoded). Hop-by-hop request headers are dropped and set by the client.
 - Request bodies: an `init.body` of known length (string, buffer, view,
   Blob, URLSearchParams, FormData) and a Request's own body are read in
   full and sent with Content-Length; any other `init.body` (a
@@ -2346,9 +2364,11 @@ parts that are easy to get wrong.
   errors the body stream.
 - The body stream has highWaterMark 0 and reads the connection only on a
   pull, so vsock credit follows the consumer. Keep it that way.
-- Browsers drop `Set-Cookie` from a constructed Response (the "response"
-  header guard), and `res.url` is empty; Node keeps `Set-Cookie`
-  (`headers.getSetCookie()`).
+- Browsers drop `Cookie`, `Host` and others from a constructed Request and
+  `Set-Cookie` from a Response (their header guards), so `init.headers` are
+  sent as given and the Response's `headers` is replaced by a plain
+  `Headers`. A Request passed as `input` has already lost them, and a
+  `clone()` of the Response loses `Set-Cookie`. `res.url` is empty.
 
 ## Network (`js/core/net.ts`, `net-wisp.ts`, `js/node/net.ts`)
 
@@ -2392,7 +2412,8 @@ parts that are easy to get wrong.
   guest has none beyond DHCP and DNS (except through a tunnel: tailnet
   peers, and everything with a Tailscale exit node).
 - Wisp has no DNS, so the guest gets stable fake addresses from
-  198.18.0.0/15 and a bad name fails at connect time (with a Tailscale
+  198.18.0.0/15 (in order, from 198.18.0.1; a machine snapshot keeps the
+  table, above) and a bad name fails at connect time (with a Tailscale
   exit node chosen, NetStack forwards the guest's queries through the
   tunnel instead and refuses the fake addresses given before, net.ts).
   The table holds
@@ -2442,7 +2463,10 @@ parts that are easy to get wrong.
   `connectByName` (default off: it would change where connections to
   /etc/hosts entries, pinned addresses or the `hostLoopback` gateway go)
   `inner` gets the sniffed name instead of the address. `lookup`, `ping`
-  (when `inner` has one) and `close` go to `inner`. The policy is a
+  (when `inner` has one) and `close` go to `inner`, and so do a machine
+  snapshot's `saveState()` and `restoreState()`, with the `dnsName` table
+  beside the inner state (`policyNames`), so a restored guest's cached
+  answers keep their names. The policy is a
   function, so the worker's `net` spec cannot carry it.
 - Not implemented: IPv6, IP fragments, ICMP other than echo, SACK,
   timestamps and inbound connections and datagrams (except from a

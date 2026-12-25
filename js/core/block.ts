@@ -218,11 +218,19 @@ export class DirectBlocks {
 		if (off + bytes > r.size) return -EIO;
 		const nseg = dv.getUint32(p + 24, true);
 		const views: Uint8Array[] = [];
+		let segStart = -1, segLen = 0;
 		for (let i = 0; i < nseg; i++) {
 			const a = Number(dv.getBigUint64(p + REQ_SEGS + 16 * i, true));
 			const l = Number(dv.getBigUint64(p + REQ_SEGS + 16 * i + 8, true));
-			views.push(u8.subarray(a, a + l));
+			if (segStart >= 0 && a === segStart + segLen) {
+				segLen += l;
+			} else {
+				if (segStart >= 0) views.push(u8.subarray(segStart, segStart + segLen));
+				segStart = a;
+				segLen = l;
+			}
 		}
+		if (segStart >= 0) views.push(u8.subarray(segStart, segStart + segLen));
 		// Counted before the read, as BlockHost counts its own: failed reads too.
 		if (this.counters) {
 			this.counters[0]!++;
@@ -340,11 +348,19 @@ export class BlockHost {
 		const views: Uint8Array[] = [];
 		if (op === OP_READ || op === OP_WRITE) {
 			const u8 = this.k.u8();
+			let segStart = -1, segLen = 0;
 			for (let i = 0; i < nseg; i++) {
 				const a = Number(dv.getBigUint64(p + REQ_SEGS + 16 * i, true));
 				const l = Number(dv.getBigUint64(p + REQ_SEGS + 16 * i + 8, true));
-				views.push(u8.subarray(a, a + l));
+				if (segStart >= 0 && a === segStart + segLen) {
+					segLen += l;
+				} else {
+					if (segStart >= 0) views.push(u8.subarray(segStart, segStart + segLen));
+					segStart = a;
+					segLen = l;
+				}
 			}
+			if (segStart >= 0) views.push(u8.subarray(segStart, segStart + segLen));
 		}
 
 		let r: unknown;
@@ -504,6 +520,8 @@ export interface DiskBase {
 	/** Block indices with content, ascending (SparseBase; used by exportParts). */
 	keys?(): number[];
 	read(off: number, len: number): MaybePromise<Uint8Array>;
+	/** Optional direct read into caller-provided views (avoids intermediate allocations and copies). */
+	readInto?(off: number, views: Uint8Array[]): MaybePromise<void>;
 }
 
 /** What OverlayStore.open() found. */
@@ -555,6 +573,10 @@ export class ZeroBase implements DiskBase {
 	read(_off: number, len: number): Uint8Array {
 		return new Uint8Array(len);
 	}
+
+	readInto(_off: number, views: Uint8Array[]): void {
+		for (const v of views) v.fill(0);
+	}
 }
 
 /** A base made of a few non-zero 4 KiB blocks (a decoded kwsparse image, or a Map). */
@@ -595,6 +617,17 @@ function copyPart(out: Uint8Array, off: number, blk: Uint8Array, b: number, s: n
 	if (blk === ZERO || !blk.length) out.fill(0, s - off, e - off);
 	else out.set(blk.subarray(s - b * BLOCK, e - b * BLOCK), s - off);
 }
+
+/** Validate a 64-hex-digit SHA-256 digest and normalize to lowercase. */
+export function normalizeSha256(sha256: string | undefined, what = "disk"): string | undefined {
+	if (sha256 === undefined) return undefined;
+	if (typeof sha256 !== "string" || !/^[0-9a-fA-F]{64}$/.test(sha256))
+		throw new Error(`${what}: sha256 must be 64 hex digits`);
+	return sha256.toLowerCase();
+}
+
+/** Lazy-opened HttpBase instances without sha256 or ignoreValidator: unsafe for persistent CowDisk stores. */
+const LAZY_UNPINNED_HTTP = new WeakSet<HttpBase>();
 
 export interface CowDiskOptions {
 	/** Persistence for the overlay (loaded lazily after open()). */
@@ -704,6 +737,9 @@ export class CowDisk implements BlockDevice {
 	 */
 	async open({ onMismatch = "clear" }: { onMismatch?: "clear" | "refuse" } = {}): Promise<this> {
 		if (!this.store) return this;
+		if (this.base instanceof HttpBase && LAZY_UNPINNED_HTTP.has(this.base)) {
+			throw new Error(`${this.base.url}: lazyOpen on a persistent CowDisk requires sha256 or ignoreValidator: true`);
+		}
 		const st = await this.store.open(this.base.identity ?? "", { onMismatch });
 		if (st.mismatch !== undefined) {
 			const e = new Error(`saved data belongs to "${st.mismatch}", expected "${this.base.identity ?? ""}"`);
@@ -752,8 +788,24 @@ export class CowDisk implements BlockDevice {
 	// --- reads ---------------------------------------------------------------
 
 	read(off: number, views: Uint8Array[]): MaybePromise<void> {
-		const len = views.reduce((n, v) => n + v.length, 0);
+		let len = 0;
+		for (const v of views) len += v.length;
+		if (!len) return;
 		const b0 = Math.floor(off / BLOCK), b1 = Math.floor((off + len - 1) / BLOCK);
+		let allBase = true;
+		if (this.mem.size || this.ahead.size || this.stored.size) {
+			for (let b = b0; b <= b1; b++) {
+				if (this.mem.has(b) || this.ahead.has(b) || this.stored.has(b)) {
+					allBase = false;
+					break;
+				}
+			}
+		}
+		if (allBase) {
+			if (this.base.readInto) return this.base.readInto(off, views);
+			const r = this.base.read(off, len);
+			return r instanceof Promise ? r.then((buf) => scatter(views, buf)) : scatter(views, r);
+		}
 		const out = new Uint8Array(len);
 		const fromStore: number[] = [], fromBase: number[] = [];
 		// Blocks in memory are copied now: by the time a store or base read
@@ -1084,6 +1136,8 @@ export class CowDisk implements BlockDevice {
 	/** Identity of the base needed by a forkable snapshot. The overlay carries the writes. */
 	forkSnapshotState(): DiskSnapshotState {
 		if (this.store) throw new Error("forkable snapshots require an in-memory CowDisk without a store");
+		if (this.base instanceof HttpBase && LAZY_UNPINNED_HTTP.has(this.base))
+			throw new Error(`${this.base.url}: snapshot requires sha256, ignoreValidator: true, or a probed HTTP validator on a lazyOpen disk`);
 		if (this.base instanceof HttpBase && !this.base.validator) throw new Error("forkable snapshots need an HTTP base opened in strict mode with a validator");
 		const name = this.base.snapshotIdentity?.() ?? this.base.identity;
 		if (!name) throw new Error("its base image has no identity to check on restore");
@@ -1140,6 +1194,8 @@ export class CowDisk implements BlockDevice {
 	}
 
 	snapshotState(): DiskSnapshotState {
+		if (this.base instanceof HttpBase && LAZY_UNPINNED_HTTP.has(this.base))
+			throw new Error(`${this.base.url}: snapshot requires sha256, ignoreValidator: true, or a probed HTTP validator on a lazyOpen disk`);
 		if (this.persistent) {
 			const name = this.store!.name ?? "store";
 			return { name, identity: `store ${name} ${this.storeIdentity ?? ""} uid=${this.storeUid ?? "-"}`, gen: this.gen };
@@ -1354,6 +1410,28 @@ export interface HttpBaseOptions {
 	cacheTurns?: boolean;
 	/** Host diagnostics (a failed prefetch); default console.warn. */
 	log?: (msg: string) => void;
+	/**
+	 * Expected image size in bytes (must be a positive safe integer multiple of 512).
+	 * Required with `lazyOpen: true`; also verified against the server's `Content-Range`
+	 * total size when opening eagerly or on the first lazy HTTP response.
+	 */
+	size?: number;
+	/** Deprecated/ignored on HttpBase: base identity is always derived from `sha256` or the verified HTTP validator. */
+	identity?: string;
+	/** Optional expected SHA-256 hex digest (64 hex digits) to content-pin the HTTP base identity (consistent across eager and `lazyOpen: true`). */
+	sha256?: string;
+	/**
+	 * Skip the opening 256 KiB Range probe when `size` is provided: `open()` performs
+	 * zero network requests, and the first actual `read()` fetches only the requested
+	 * blocks on demand, failing closed if the server's `Content-Range` total length
+	 * does not match `size`.
+	 */
+	lazyOpen?: boolean;
+	/**
+	 * Optional HTTP fetch cache mode override (e.g. `"force-cache"` or `"default"`
+	 * for sha256-pinned immutable URLs).
+	 */
+	cache?: RequestCache;
 }
 
 /** What an HttpBase fetched (HttpBase.stats). */
@@ -1403,26 +1481,73 @@ export class HttpBase implements DiskBase {
 	 * size, the validator and the distro header (and is kept). Then the
 	 * prefetch, if any, starts (see HttpBaseOptions.prefetch), and the
 	 * background tier waits for its turn (HttpBaseOptions.background).
+	 * With `lazyOpen: true` and a valid `size` (positive safe integer multiple
+	 * of 512), zero network requests are issued during open(); the first actual
+	 * read() verifies `Content-Range` total length against `size` and fails
+	 * closed on any mismatch.
 	 */
-	static async open(url: string, { chunkSize = 256 * 1024, maxRequest = 4 * 1024 * 1024, readAhead = 4 * 1024 * 1024, strict = false, ignoreValidator = false, prefetch, background, cacheTurns = false, log }: HttpBaseOptions = {}): Promise<HttpBase> {
-		// The one request that asks the server (a cached copy is revalidated):
+	static async open(url: string, { chunkSize = 256 * 1024, maxRequest = 4 * 1024 * 1024, readAhead = 4 * 1024 * 1024, strict = false, ignoreValidator = false, prefetch, background, cacheTurns = false, log, size: expectedSize, sha256, lazyOpen = false, cache }: HttpBaseOptions = {}): Promise<HttpBase> {
+		const normSha = normalizeSha256(sha256, url);
+		if (expectedSize !== undefined && (!Number.isSafeInteger(expectedSize) || expectedSize <= 0 || expectedSize % 512 !== 0)) {
+			throw new Error(`${url}: size must be a positive safe integer multiple of 512 (got ${expectedSize})`);
+		}
+		if (lazyOpen) {
+			if (expectedSize === undefined) {
+				throw new Error(`${url}: lazyOpen requires size (a positive safe integer multiple of 512)`);
+			}
+			const b = new HttpBase();
+			b.url = url;
+			b.size = expectedSize;
+			if (log) b.log = log;
+			if (normSha) {
+				b.identity = `${url} ${b.size} sha256=${normSha}`;
+			} else if (ignoreValidator) {
+				b.identity = `${url} ${b.size} `;
+			} else {
+				b.identity = `${url} ${b.size} `;
+				LAZY_UNPINNED_HTTP.add(b);
+			}
+			b.#ignoreValidator = ignoreValidator;
+			b.#lazyStrict = strict && !ignoreValidator;
+			b.#lazyUnprobed = true;
+			if (strict && ignoreValidator) b.validator = "";
+			b.#seen = "";
+			b.#cacheMode = cache;
+			b.#cacheTurns = cacheTurns;
+			b.chunkSize = chunkSize;
+			b.maxChunks = Math.max(1, Math.floor(maxRequest / chunkSize));
+			const path = url.split("#", 1)[0]!;
+			if (cacheTurns && !path.includes("?") && (/^https?:/i.test(path) || !/^[a-z][a-z\d+.-]*:/i.test(path))) {
+				b.#block = b.maxChunks;
+				b.#urlParts = [path, url.slice(path.length)];
+			}
+			b.#aheadMax = readAhead ? Math.max(1, Math.floor(readAhead / chunkSize)) : 0;
+			return b;
+		}
+		// The one request that asks the server (a cached copy is revalidated unless cache overrides it):
 		// its validator is what every later, cached response is held to.
-		const r = await fetch(url, { headers: { range: `bytes=0-${chunkSize - 1}` }, cache: "no-cache" });
+		const r = await fetch(url, { headers: { range: `bytes=0-${chunkSize - 1}` }, cache: cache ?? "no-cache" });
 		if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
 		if (r.status !== 206) {
 			void r.body?.cancel().catch(() => {});
 			throw new Error(`${url}: server does not support Range requests`);
 		}
 		const size = rangeSize(r, 0, chunkSize, url);
+		if (expectedSize !== undefined && size !== expectedSize) {
+			void r.body?.cancel().catch(() => {});
+			throw new Error(`${url}: size ${size} does not match expected ${expectedSize}`);
+		}
 		const head = new Uint8Array(await r.arrayBuffer());
 		const b = new HttpBase();
 		b.url = url;
 		b.size = size;
 		if (log) b.log = log;
 		const validator = ignoreValidator ? "" : r.headers.get("etag") ?? r.headers.get("last-modified") ?? "";
-		b.identity = `${url} ${b.size} ${validator}`;
+		b.identity = normSha ? `${url} ${b.size} sha256=${normSha}` : `${url} ${b.size} ${validator}`;
 		if (strict) b.validator = validator;
 		b.#seen = validator;
+		b.#ignoreValidator = ignoreValidator;
+		b.#cacheMode = cache;
 		b.#cacheTurns = cacheTurns;
 		b.chunkSize = chunkSize;
 		b.maxChunks = Math.max(1, Math.floor(maxRequest / chunkSize));
@@ -1500,16 +1625,37 @@ export class HttpBase implements DiskBase {
 		});
 	}
 
-	/** Check a response against the image open() saw: its size (`total`, if known) and, if given, its validator. */
+	/** Check a response against the image open() saw (or expected lazyOpen size): its size (`total`, if known) and, if given, its validator. */
 	#check(r: Response, total: number | undefined, what: string, validator: string | null = this.validator): void {
 		const v = r.headers.get("etag") ?? r.headers.get("last-modified") ?? "";
-		if ((total === undefined || total === this.size) && !(validator && v && v !== validator)) return;
+		if (total !== undefined && total !== this.size) {
+			void r.body?.cancel().catch(() => {});
+			throw new Error(`${this.url}: ${what}: the image changed since it was opened (size ${total}, ${v || "no validator"}; opened as ${this.size}, ${validator || "no validator"})`);
+		}
+		// Lazy open: latch validator from the first verified response so later ranges are held to it too.
+		if (this.#lazyUnprobed) {
+			this.#lazyUnprobed = false;
+			if (!this.#ignoreValidator) {
+				if (this.#lazyStrict && this.validator === null) this.validator = v;
+				if (!this.#seen) this.#seen = v;
+				if (LAZY_UNPINNED_HTTP.has(this)) {
+					this.identity = `${this.url} ${this.size} ${v}`;
+					LAZY_UNPINNED_HTTP.delete(this);
+				}
+			}
+			return;
+		}
+		if (!(validator && v && v !== validator)) return;
 		void r.body?.cancel().catch(() => {});
 		throw new Error(`${this.url}: ${what}: the image changed since it was opened (size ${total ?? "?"}, ${v || "no validator"}; opened as ${this.size}, ${validator || "no validator"})`);
 	}
 
 	/** The validator open() saw ("" if the server sends none). */
 	#seen = "";
+	#ignoreValidator = false;
+	#lazyStrict = false;
+	#lazyUnprobed = false;
+	#cacheMode: RequestCache | undefined;
 
 	/**
 	 * Fetch a part of the image at `url`. With `cached` (the request has its
@@ -1518,12 +1664,35 @@ export class HttpBase implements DiskBase {
 	 * response to that validator (#check). A cached copy that fails (it is of
 	 * another build of the image) is fetched again from the server. Without
 	 * a validator nothing could tell a stale copy, so the cache mode is the
-	 * browser's default. Without `cached`: around the cache (`no-store`).
+	 * browser's default (or `#cacheMode` if explicitly set for immutable URLs).
+	 * Without `cached`: around the cache (`no-store`).
 	 */
 	async #get(url: string, headers: Record<string, string> | undefined, ok: (r: Response) => void, cached: boolean): Promise<Response> {
 		const init: RequestInit = headers ? { headers } : {};
-		if (!cached || !this.#seen) {
-			const r = await fetch(url, cached ? init : { ...init, cache: "no-store" });
+		if (!cached) {
+			const r = await fetch(url, { ...init, cache: "no-store" });
+			ok(r);
+			return r;
+		}
+		if (this.#cacheMode === "force-cache") {
+			const c = await fetch(url, { ...init, cache: "force-cache" });
+			try {
+				ok(c);
+				return c;
+			} catch {
+				void c.body?.cancel().catch(() => {});
+			}
+			const r = await fetch(url, { ...init, cache: "reload" });
+			ok(r);
+			return r;
+		}
+		if (this.#cacheMode) {
+			const r = await fetch(url, { ...init, cache: this.#cacheMode });
+			ok(r);
+			return r;
+		}
+		if (!this.#seen) {
+			const r = await fetch(url, this.#lazyUnprobed ? { ...init, cache: "no-cache" } : init);
 			ok(r);
 			return r;
 		}
@@ -1531,7 +1700,9 @@ export class HttpBase implements DiskBase {
 		try {
 			ok(c);
 			return c;
-		} catch {}
+		} catch {
+			void c.body?.cancel().catch(() => {});
+		}
 		const r = await fetch(url, { ...init, cache: "reload" });
 		ok(r);
 		return r;
@@ -1865,7 +2036,7 @@ export class BaseDisk implements BlockDevice {
 	constructor(base: DiskBase, { sha256 }: { sha256?: string } = {}) {
 		this.base = base;
 		this.size = Math.floor(base.size / 512) * 512;
-		this.#sha256 = sha256?.toLowerCase();
+		this.#sha256 = normalizeSha256(sha256, base.identity || "disk");
 	}
 
 	/** The base's fetch counters (an HttpBase's, see HttpBaseStats), if it keeps any. */
@@ -1874,6 +2045,7 @@ export class BaseDisk implements BlockDevice {
 	}
 
 	read(off: number, views: Uint8Array[]): MaybePromise<void> {
+		if (this.base.readInto) return this.base.readInto(off, views);
 		const len = views.reduce((n, v) => n + v.length, 0);
 		const r = this.base.read(off, len);
 		return r instanceof Promise ? r.then((buf) => scatter(views, buf)) : scatter(views, r);
@@ -1892,6 +2064,8 @@ export class BaseDisk implements BlockDevice {
 				stamp: `sha256=${this.#sha256}`,
 			};
 		}
+		if (this.base instanceof HttpBase && LAZY_UNPINNED_HTTP.has(this.base))
+			throw new Error(`${this.base.url}: snapshot requires sha256, ignoreValidator: true, or a probed HTTP validator on a lazyOpen disk`);
 		if (!this.base.identity) throw new Error("its base image has no identity to check on restore");
 		return { name: this.base.identity, identity: `base ${this.base.identity}`, gen: 0 };
 	}
@@ -1899,4 +2073,10 @@ export class BaseDisk implements BlockDevice {
 	snapshotSeal(): { state: DiskSnapshotState; done: Promise<void> } {
 		return { state: this.snapshotState(), done: Promise.resolve() };
 	}
+}
+
+/** @internal True if `d` is backed by an unprobed, unpinned `lazyOpen` HttpBase (no `sha256`, no `ignoreValidator`). */
+export function isUnpinnedLazyHttp(d: BlockDevice): boolean {
+	const base = (d as { base?: unknown }).base;
+	return base instanceof HttpBase && LAZY_UNPINNED_HTTP.has(base);
 }

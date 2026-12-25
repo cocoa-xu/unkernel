@@ -4,7 +4,7 @@
 // requests) under a copy-on-write overlay that is saved in IndexedDB, and
 // the persistent data disk (an ext4 file system kept in IndexedDB, or in
 // OPFS extent files: core/opfs-disk.ts, web/opfs.ts).
-import { BaseDisk, CowDisk, HttpBase, SparseBase, ZeroBase, type OverlayStore, type StoreIndex } from "../core/block.ts";
+import { BaseDisk, CowDisk, HttpBase, SparseBase, ZeroBase, normalizeSha256, type OverlayStore, type StoreIndex } from "../core/block.ts";
 import { DistroDisk } from "../core/distro.ts";
 import { decodeKwsparse, gunzipIfNeeded, isZeroBlock, type KwsparseImage } from "../core/kwsparse.ts";
 import { OPFS_EXTENT, OpfsDisk, type OpfsDiskDir } from "../core/opfs-disk.ts";
@@ -335,8 +335,20 @@ export interface HttpDiskOptions {
 	/** Save the overlay in IndexedDB on each flush (default true, if IndexedDB exists). */
 	persist?: boolean;
 	chunkSize?: number;
+	/** Check ranges against image size only, not ETag/Last-Modified (HttpBaseOptions.ignoreValidator). */
+	ignoreValidator?: boolean;
 	/** Take turns on the HTTP cache (HttpBaseOptions.cacheTurns), default true. */
 	cacheTurns?: boolean;
+	/** Skip the opening 256 KiB Range probe when `size` is known (HttpBaseOptions.lazyOpen); requires `sha256` or `ignoreValidator: true` when `persist` is enabled. */
+	lazyOpen?: boolean;
+	/** Expected image size in bytes (positive safe integer multiple of 512); required with `lazyOpen: true`. */
+	size?: number;
+	/** Optional expected SHA-256 hex digest (64 hex digits) to content-pin the base identity across eager and `lazyOpen: true` opens. */
+	sha256?: string;
+	/** Deprecated/ignored on HttpBase: base identity is derived from `sha256` or the verified HTTP validator. */
+	identity?: string;
+	/** Optional HTTP fetch cache mode override (e.g. `"force-cache"` or `"default"`). */
+	cache?: RequestCache;
 	log?: (msg: string) => void;
 	/** A save failed (e.g. QuotaExceededError). */
 	onError?: (err: unknown) => void;
@@ -348,8 +360,12 @@ export interface HttpDiskOptions {
  * A saved overlay that belongs to another version of the image (size, ETag)
  * is dropped, loudly (it would corrupt the file system).
  */
-export async function openHttpDisk(url: string, { name = url, persist = true, chunkSize, cacheTurns = true, log, onError }: HttpDiskOptions = {}): Promise<CowDisk> {
-	const base = await HttpBase.open(url, { chunkSize, cacheTurns });
+export async function openHttpDisk(url: string, { name = url, persist = true, chunkSize, ignoreValidator, cacheTurns = true, lazyOpen, size, sha256, cache, log, onError }: HttpDiskOptions = {}): Promise<CowDisk> {
+	const normSha = normalizeSha256(sha256, url);
+	if (persist && lazyOpen && !normSha && !ignoreValidator) {
+		throw new Error(`${url}: lazyOpen on a persistent HTTP disk requires sha256 or ignoreValidator: true`);
+	}
+	const base = await HttpBase.open(url, { chunkSize, ignoreValidator, cacheTurns, lazyOpen, size, sha256: normSha, cache, log });
 	const store = persist && typeof indexedDB !== "undefined" ? new IdbStore(name, { log }) : null;
 	return new CowDisk(base, { store, log, onError }).open({ onMismatch: "clear" });
 }
@@ -379,9 +395,9 @@ export async function resetHttpDisk(name: string): Promise<void> {
  * records instead of the URL, size and ETag (distro.ts). `cacheTurns`
  * (HttpBaseOptions.cacheTurns) defaults to true.
  */
-export async function openDistroDisk(url: string, { chunkSize, prefetch, ignoreValidator, cacheTurns = true, log, sha256 }: { chunkSize?: number; prefetch?: number | false; ignoreValidator?: boolean; cacheTurns?: boolean; log?: (msg: string) => void; sha256?: string } = {}): Promise<DistroDisk> {
+export async function openDistroDisk(url: string, { chunkSize, prefetch, ignoreValidator, cacheTurns = true, log, sha256, size, identity, lazyOpen, cache }: { chunkSize?: number; prefetch?: number | false; ignoreValidator?: boolean; cacheTurns?: boolean; log?: (msg: string) => void; sha256?: string; size?: number; identity?: string; lazyOpen?: boolean; cache?: RequestCache } = {}): Promise<DistroDisk> {
 	const abs = typeof location === "object" && location?.href ? new URL(url, location.href).href : url;
-	return DistroDisk.open(new BaseDisk(await HttpBase.open(abs, { chunkSize, prefetch, ignoreValidator, cacheTurns, log, strict: true })), { name: abs, log, sha256 });
+	return DistroDisk.open(new BaseDisk(await HttpBase.open(abs, { chunkSize, prefetch, ignoreValidator, cacheTurns, log, strict: true, size, lazyOpen, cache })), { name: abs, log, sha256, identity, lazyOpen });
 }
 
 
@@ -469,8 +485,8 @@ async function idbHas(dbName: string): Promise<boolean | undefined> {
 }
 
 export interface OpenDataDiskOptions extends DataDiskNameOptions {
-	/** The template: a kwsparse image (gzipped or not), or a decoded one. */
-	template: Uint8Array | ArrayBuffer | KwsparseImage;
+	/** The template: a kwsparse image (gzipped or not), a decoded one, or a lazy provider called only when seeding. */
+	template: Uint8Array | ArrayBuffer | KwsparseImage | (() => Promise<Uint8Array | ArrayBuffer | KwsparseImage>);
 	/**
 	 * "persistent" (default): the IndexedDB store, seeded from the template
 	 * on first use. "snapshot": memory only, starting from a consistent copy
@@ -516,7 +532,8 @@ export function openDataDisk(o: OpenDataDiskOptions): Promise<CowDisk | OpfsDisk
 }
 
 async function decodeTemplate(template: OpenDataDiskOptions["template"]): Promise<KwsparseImage> {
-	const tpl = "indices" in template ? template : decodeKwsparse(await gunzipIfNeeded(template));
+	const raw = typeof template === "function" ? await template() : template;
+	const tpl = "indices" in raw ? raw : decodeKwsparse(await gunzipIfNeeded(raw));
 	if (tpl.blockSize !== BLOCK) throw new Error(`data disk template: block size ${tpl.blockSize}, need ${BLOCK}`);
 	return tpl;
 }
@@ -526,13 +543,13 @@ const wantSize = (tpl: KwsparseImage, size: number | undefined) =>
 
 async function openIdbDataDisk({ name = DATA_DISK_NAME, version = DATA_DISK_VERSION, template, mode = "persistent",
 	snapshotLimit = 64 * 1048576, size, log = (m) => console.warn(m), onError }: OpenDataDiskOptions): Promise<CowDisk> {
-	const tpl = await decodeTemplate(template);
 	const haveIdb = typeof indexedDB !== "undefined";
-	const want = wantSize(tpl, size);
 	const { store } = dataDiskStore(0, { name, version, log });
 	const idOf = (n: number) => dataDiskStore(n, { name, version }).identity;
 
 	if (mode !== "persistent" || !haveIdb) {
+		const tpl = await decodeTemplate(template);
+		const want = wantSize(tpl, size);
 		let base = new SparseBase(want ?? tpl.size, tpl.map()), from = "the template";
 		if (haveIdb && snapshotLimit >= 0) {
 			try {
@@ -559,34 +576,44 @@ async function openIdbDataDisk({ name = DATA_DISK_NAME, version = DATA_DISK_VERS
 
 	await warnOtherVersions(name, version, log);
 	// The saved size (another format's identity: none, and the open below refuses it), grown to `want`.
-	const savedId = await store.identity();
-	if (savedId !== undefined && isFencedIdentity(savedId)) {
-		await store.close();
-		throw formatError(`the data disk now lives in OPFS (this browser's origin private file system, where the page keeps it in worker mode); ` +
-			`IndexedDB ${store.name} only marks the move (its blocks are removed after it), and this page leaves it as it is`);
+	try {
+		const savedId = await store.identity();
+		if (savedId !== undefined && isFencedIdentity(savedId)) {
+			throw formatError(`the data disk now lives in OPFS (this browser's origin private file system, where the page keeps it in worker mode); ` +
+				`IndexedDB ${store.name} only marks the move (its blocks are removed after it), and this page leaves it as it is`);
+		}
+		const savedSize = identitySize(savedId, name, version);
+		let tpl: KwsparseImage | undefined;
+		const getTpl = async () => (tpl ??= await decodeTemplate(template));
+		const want = savedSize !== undefined
+			? (size !== undefined && size > 0 ? Math.max(savedSize, Math.floor(size / BLOCK) * BLOCK) : undefined)
+			: wantSize(await getTpl(), size);
+		let eff = savedSize ?? want ?? (await getTpl()).size;
+		if (savedId !== undefined && want !== undefined && want > eff && await store.relabel(savedId, idOf(want))) {
+			log(`[host] data disk: grew from ${eff / 1073741824} GiB to ${want / 1073741824} GiB (the guest grows its file system at boot)`);
+			eff = want;
+		}
+		const identity = idOf(eff);
+		const st = await store.open(identity, { onMismatch: "refuse" });
+		if (st.mismatch !== undefined) {
+			throw formatError(`the saved data disk is "${st.mismatch}", this page expects "${identity}"; it was left untouched`);
+		}
+		const d = new CowDisk(new ZeroBase(eff), { store, log, onError });
+		if (!st.initialized) {
+			const t = await getTpl();
+			const uid = await store.seed(t.indices.map((b, i) => [b, t.block(i).slice()]), identity);
+			d.adoptStore({ keys: new Set(t.indices), initialized: true, gen: 0, uid }, identity);
+			d.seeded = true;
+			log(`[host] data disk: created from the template (${t.indices.length} blocks) in IndexedDB ${store.name}`);
+		} else {
+			d.adoptStore(st, identity);
+		}
+		d.identity = identity;
+		return d;
+	} catch (e) {
+		await store.close().catch(() => {});
+		throw e;
 	}
-	let eff = identitySize(savedId, name, version) ?? want ?? tpl.size;
-	if (savedId !== undefined && want !== undefined && want > eff && await store.relabel(savedId, idOf(want))) {
-		log(`[host] data disk: grew from ${eff / 1073741824} GiB to ${want / 1073741824} GiB (the guest grows its file system at boot)`);
-		eff = want;
-	}
-	const identity = idOf(eff);
-	const st = await store.open(identity, { onMismatch: "refuse" });
-	if (st.mismatch !== undefined) {
-		await store.close();
-		throw formatError(`the saved data disk is "${st.mismatch}", this page expects "${identity}"; it was left untouched`);
-	}
-	const d = new CowDisk(new ZeroBase(eff), { store, log, onError });
-	if (!st.initialized) {
-		const uid = await store.seed(tpl.indices.map((b, i) => [b, tpl.block(i).slice()]), identity);
-		d.adoptStore({ keys: new Set(tpl.indices), initialized: true, gen: 0, uid }, identity);
-		d.seeded = true;
-		log(`[host] data disk: created from the template (${tpl.indices.length} blocks) in IndexedDB ${store.name}`);
-	} else {
-		d.adoptStore(st, identity);
-	}
-	d.identity = identity;
-	return d;
 }
 
 /** The OpfsDisk of a data disk (its meta file taken: the lock), in a dedicated worker. */
@@ -598,12 +625,13 @@ async function openOpfsDisk(name: string, version: string, { dir, log, onError, 
 async function openOpfsDataDisk({ name = DATA_DISK_NAME, version = DATA_DISK_VERSION, template, mode = "persistent", size,
 	log = (m) => console.warn(m), onError, waitMs, dir }: OpenDataDiskOptions): Promise<OpfsDisk> {
 	if (mode !== "persistent") throw new Error("the OPFS data disk has no snapshot mode (use the IndexedDB backend for an in-memory copy)");
-	const tpl = await decodeTemplate(template);
-	const want = wantSize(tpl, size);
 	const idOf = (n: number) => dataDiskStore(n, { name, version }).identity;
+	// Open OPFS directory & SyncAccessHandle first: an already-complete disk does not need to decode or wait for the bundled template.
 	const disk = await openOpfsDisk(name, version, { dir, log, onError, waitMs });
 	try {
 		if (!disk.complete) {
+			const tpl = await decodeTemplate(template);
+			const want = wantSize(tpl, size);
 			if (disk.header) log(`[host] data disk: OPFS kwdisk/${name}-${version} was cut off while it was being made (${disk.header.origin ?? "a format"}): made again from the template`);
 			const eff = want ?? tpl.size;
 			await disk.format({ identity: idOf(eff), size: eff, image: tpl, origin: "template" });
@@ -611,11 +639,12 @@ async function openOpfsDataDisk({ name = DATA_DISK_NAME, version = DATA_DISK_VER
 			log(`[host] data disk: created from the template (${tpl.indices.length} blocks) in OPFS kwdisk/${name}-${version}`);
 		} else {
 			const saved = identitySize(disk.identity, name, version);
+			const reqSize = size !== undefined && size > 0 ? Math.floor(size / BLOCK) * BLOCK : undefined;
 			if (saved === undefined || saved !== disk.size)
-				throw formatError(`the saved data disk is "${disk.identity}", this page expects "${idOf(want ?? disk.size)}"; it was left untouched`);
-			if (want !== undefined && want > saved) {
-				disk.grow(want, idOf(want));
-				log(`[host] data disk: grew from ${saved / 1073741824} GiB to ${want / 1073741824} GiB (the guest grows its file system at boot)`);
+				throw formatError(`the saved data disk is "${disk.identity}", this page expects "${idOf(reqSize ?? disk.size)}"; it was left untouched`);
+			if (reqSize !== undefined && reqSize > saved) {
+				disk.grow(reqSize, idOf(reqSize));
+				log(`[host] data disk: grew from ${saved / 1073741824} GiB to ${reqSize / 1073741824} GiB (the guest grows its file system at boot)`);
 			}
 		}
 		return disk;

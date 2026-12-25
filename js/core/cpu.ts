@@ -59,6 +59,18 @@ export interface CpuBlocker {
 	message: string;
 }
 
+/**
+ * Standby worker synchronization states in `CpuInit.go[0]`:
+ * - `GO_WAIT_INIT` (0): thread started, waiting for CPU 0 to finish restoring memory before touching `memory` or instantiating Wasm.
+ * - `GO_READY_INIT` (1): memory is ready (`__wasm_init_memory_flag === 2`); thread instantiates Wasm and waits for `wasm_cpu_start`.
+ * - `GO_RUN` (2): `wasm_cpu_start` fired and wrote `idle` to `BigInt64Array(go.buffer)[1]`; thread enters the kernel.
+ * - `GO_FAILED` (-1): thread hit a fatal error before `GO_RUN`; CPU 0 drops it and spawns a fresh thread on demand.
+ */
+export const GO_WAIT_INIT = 0;
+export const GO_READY_INIT = 1;
+export const GO_RUN = 2;
+export const GO_FAILED = -1;
+
 /** What CPU 0's host sends to start a CPU (structured-cloneable). */
 export interface CpuInit {
 	/** The CPU number (1..). */
@@ -66,12 +78,17 @@ export interface CpuInit {
 	/** The idle task (kw_secondary_entry's argument), unless `go` brings it. */
 	idle: bigint;
 	/**
-	 * A thread started before the kernel asks for it (Kernel.startCpu()):
-	 * it instantiates the module, then waits until [0] is 1 (wasm_cpu_start)
-	 * and takes the idle task from the BigInt64 at [1] (bytes 8..15). One
-	 * that fails before then sets [0] to 2 (compareExchange, as the host).
+	 * A thread started before the kernel asks for it (Kernel.prewarmCpus / Kernel.startCpu):
+	 * uses `GO_WAIT_INIT` / `GO_READY_INIT` / `GO_RUN` / `GO_FAILED` in `[0]` and the idle
+	 * task pointer in `BigInt64Array(go.buffer)[1]` (bytes 8..15).
 	 */
 	go?: Int32Array;
+	/**
+	 * When true with `go`, wait until `go[0] !== GO_WAIT_INIT` before reading
+	 * `__wasm_init_memory_flag` or instantiating Wasm (safe pre-warming during
+	 * snapshot memory restore).
+	 */
+	waitInit?: boolean;
 	/**
 	 * The kernel is a restored snapshot: enter kw_secondary_resume, which
 	 * runs the CPU's saved idle task on, instead of kw_secondary_entry
@@ -226,16 +243,40 @@ export async function runCpu(init: CpuInit, port: CpuPort, hooks: CpuHooks = {})
 		Atomics.notify(i32, init.irqWord0 >> 2);
 	};
 	// A thread still waiting for its turn (CpuInit.go) that fails claims
-	// its go word (2) instead: the host drops it and starts its CPU afresh,
+	// its go word (GO_FAILED) instead: the host drops it and starts its CPU afresh,
 	// and the session, CPU 0 included, runs on.
 	const fatal = (msg: string) => {
 		port.post({ t: "fatal", msg: `CPU ${cpu}: ${msg}` });
-		if (!init.go || Atomics.compareExchange(init.go, 0, 0, 2) !== 0) stopCpu0();
+		if (init.go) {
+			let cur = Atomics.load(init.go, 0);
+			while (cur === GO_WAIT_INIT || cur === GO_READY_INIT) {
+				const prev = Atomics.compareExchange(init.go, 0, cur, GO_FAILED);
+				if (prev === cur) return;
+				cur = prev;
+			}
+			if (cur === GO_FAILED) return;
+		}
+		stopCpu0();
 	};
 	// JSPI is per thread in principle (a browser's worker may lack what its page has).
 	if (typeof WebAssembly.Suspending !== "function" || typeof WebAssembly.promising !== "function") {
 		fatal("this thread has no JSPI (WebAssembly.Suspending / WebAssembly.promising)");
 		return;
+	}
+	// Pre-warmed during snapshot memory restore: wait until CPU 0 finishes writing
+	// memory before reading __wasm_init_memory_flag or instantiating Wasm.
+	if (init.go && init.waitInit) {
+		const go = init.go;
+		const alive = setInterval(() => {}, 1 << 30);
+		try {
+			while (Atomics.load(go, 0) === GO_WAIT_INIT) {
+				const w = Atomics.waitAsync(go, 0, GO_WAIT_INIT);
+				if (w.async) await w.value;
+			}
+		} finally {
+			clearInterval(alive);
+		}
+		if (Atomics.load(go, 0) === GO_FAILED) return;
 	}
 	// The start function initialises the data only while this reads 0
 	// (CPU 0's instance did, and the kernel keeps the word reserved).
@@ -403,12 +444,18 @@ export async function runCpu(init: CpuInit, port: CpuPort, hooks: CpuHooks = {})
 		const go = init.go;
 		// A pending Atomics.waitAsync does not keep Node's worker alive: a timer does, meanwhile.
 		const alive = setInterval(() => {}, 1 << 30);
-		while (Atomics.load(go, 0) === 0) {
-			const w = Atomics.waitAsync(go, 0, 0);
-			if (w.async) await w.value;
+		try {
+			for (;;) {
+				const state = Atomics.load(go, 0);
+				if (state === GO_RUN || state === GO_FAILED) break;
+				const w = Atomics.waitAsync(go, 0, state);
+				if (w.async) await w.value;
+			}
+		} finally {
+			clearInterval(alive);
 		}
-		clearInterval(alive);
-		idle = new BigInt64Array(go.buffer)[1]!;
+		if (Atomics.load(go, 0) === GO_FAILED) return;
+		idle = Atomics.load(new BigInt64Array(go.buffer), 1);
 	}
 	port.post({ t: "running" });
 	entry(idle).then(() => trap(new Error(`${entryName} returned`)), trap);

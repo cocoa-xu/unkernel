@@ -82,8 +82,9 @@ overlayfs, behaves as it does on a server, because it runs the same code.
   on WebCodecs, and [serial ports](#serial-ports), [Bluetooth](#bluetooth)
   and [USB devices](#usb-devices) from Web Serial, Web Bluetooth and WebUSB.
 - **aarch64 user space**: ARMv8.0-A with FP and AdvSIMD plus the AES,
-  PMULL, SHA1, SHA2, SHA512, SHA3, JSCVT, CRC32, LSE atomics and dot
-  product (SDOT/UDOT) extensions, so distribution binaries and
+  PMULL, SHA1, SHA2, SHA512, SHA3, JSCVT, CRC32, LSE atomics, dot
+  product (SDOT/UDOT) and RCpc (LDAPR, LDAPUR/STLUR) extensions, so
+  distribution binaries and
   OpenSSL's hardware AES, GHASH and SHA paths run unchanged. aarch64 is a
   first-class port of
   every distribution, so their full, current package archives are
@@ -680,6 +681,25 @@ guest's 127.0.0.1 at the URL's port; the host name only goes into the
 listening on port 8000. `fetchOver(connect, url, init)` is the same client
 over any byte stream.
 
+```js
+import { websocketOver } from "unkernel";
+
+const ws = await websocketOver((port, o) => vm.connect(port, o), "ws://localhost:8000/ws");
+await ws.send("hello");
+for await (const msg of ws.messages) console.log(msg);   // a string for text, a Uint8Array for binary
+console.log(await ws.closed);                            // { code, reason, wasClean }
+```
+
+`websocketOver(connect, url, options)` is a WebSocket (RFC 6455) client
+over the same byte streams: like `vm.fetch()`, it connects to the guest's
+127.0.0.1 at the URL's port (`ws:` or `http:` URLs; no TLS, no
+extensions). `options` take `protocols`, `headers`, a `signal` that aborts
+the handshake, `maxMessage` (default 64 MiB) and `closeTimeout` (default
+5 s). A refused handshake rejects with `WebSocketHandshakeError`
+(`status`). `messages` is read only as you pull it, so the guest's sends
+wait for your reader; cancelling it, or `close(code, reason)`, closes the
+connection.
+
 ### Share memory
 
 ```js
@@ -971,7 +991,7 @@ as `"max"`, `"module-not-smp"` or `"not-isolated"`.
 On a server, `worker: true` keeps the event loop free at no cost in speed,
 and `cpus: 4` gets most of what more CPUs give (about 3x on parallel work;
 8 or 16 add little, and each CPU adds to boot time and takes 9 MiB of
-guest memory). `node test/profile.ts` measures your host, and the page's
+guest memory, 24 once its code cache grew: `codeCacheMiB`). `node test/profile.ts` measures your host, and the page's
 `/profile.html` a browser.
 
 ### Boot options and helpers
@@ -1107,7 +1127,7 @@ GPL-2.0-or-later). [THIRD-PARTY.md](THIRD-PARTY.md), in the package and on
 the page at `/licenses.md`, lists what is not unkernel's, with the notices
 its licenses ask for. The distro images it downloads hold the distributions'
 packages, which keep their own licenses. The
-kernel's source is Linux 7.3.8 plus
+kernel's source is Linux 7.4 plus
 [kernel/patches/linux](kernel/patches/linux) (`arch/wasm` is based on
 linux-wasm's). Those patches and
 `kernel/tools/fake-llvm` are GPL-2.0-only, and the patches in

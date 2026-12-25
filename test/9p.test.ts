@@ -507,6 +507,61 @@ test("nodeFs: a hung rename holds back links in its own host directory only", as
 	assert.equal(statSync(joinPath(free, "f3")).ino, statSync(joinPath(free, "f")).ino);
 });
 
+test("nodeFs close() defers closeSync(fd) while async fsync is in flight", async (t) => {
+	const dir = mkdtempSync(joinPath(tmpdir(), "unkernel-9p-fsync-close-"));
+	const fsc = createRequire(import.meta.url)("node:fs") as typeof import("node:fs");
+	const origFsync = fsc.fsync;
+	const origCloseSync = fsc.closeSync;
+	const pending: Array<{ fd: number; run: () => void }> = [];
+	const closedFds: number[] = [];
+	fsc.fsync = ((fd: number, cb: (err: NodeJS.ErrnoException | null) => void) => {
+		pending.push({ fd, run: () => origFsync(fd, cb) });
+	}) as typeof origFsync;
+	fsc.closeSync = ((fd: number) => {
+		closedFds.push(fd);
+		return origCloseSync(fd);
+	}) as typeof origCloseSync;
+	syncBuiltinESMExports();
+	t.after(() => {
+		fsc.fsync = origFsync;
+		fsc.closeSync = origCloseSync;
+		syncBuiltinESMExports();
+		rmSync(dir, { recursive: true, force: true });
+	});
+
+	writeFileSync(joinPath(dir, "f"), "hello");
+	const nfs = nodeFs(dir);
+	const f = await nfs.open("/f", { read: true, write: true, truncate: false, append: false });
+	const sync1 = f.fsync!();
+	const sync2 = f.fsync!();
+	assert.equal(pending.length, 2);
+	const fd = pending[0]!.fd;
+	assert.equal(pending[1]!.fd, fd);
+
+	const closing = f.close!();
+	assert.ok(closing instanceof Promise, "close() returns a promise while fsync is pending");
+	assert.equal(f.close!(), closing, "repeated close() returns the same pending promise");
+	assert.deepEqual(closedFds, [], "closeSync(fd) must wait for in-flight fsync calls");
+	assert.throws(() => f.read(0, 1), (e: unknown) => e instanceof FsError && e.code === "EBADF");
+	assert.throws(() => f.write!(0, enc.encode("x")), (e: unknown) => e instanceof FsError && e.code === "EBADF");
+	assert.throws(() => f.getattr!(), (e: unknown) => e instanceof FsError && e.code === "EBADF");
+	assert.throws(() => f.fsync!(), (e: unknown) => e instanceof FsError && e.code === "EBADF");
+
+	pending[0]!.run();
+	await sync1;
+	assert.deepEqual(closedFds, [], "fd stays open until the last fsync finishes");
+
+	pending[1]!.run();
+	await Promise.all([sync2, closing]);
+	assert.deepEqual(closedFds, [fd], "fd is closed once after the last fsync completes");
+
+	// Fast path with no pending fsync closes synchronously without allocating a promise.
+	const f2 = await nfs.open("/f", { read: true, write: false, truncate: false, append: false });
+	const res = f2.close!();
+	assert.equal(res, undefined);
+	assert.equal(closedFds.length, 2);
+});
+
 test("nodeFs modes: a Windows host's files and directories get x where they have r; elsewhere the host's bits stand", async (t) => {
 	// Node on Windows reports 0o666, or 0o444 for a read-only file, directories included.
 	assert.equal(hostMode("dir", 0o40666, "win32"), 0o777);

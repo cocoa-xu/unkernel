@@ -12,6 +12,7 @@
 // existing ones.
 
 import type { DiskSpec, DiskState, NetSpec, SkippedDisk } from "./devices.ts";
+import type { IrohFromWorker, IrohSpec, IrohToWorker } from "./net-iroh.ts";
 import type { NetTunnelConfig } from "./net-tunnel.ts";
 import type { DistroInfo } from "./distro.ts";
 import type { DisplayMode, DisplaySize } from "./display.ts";
@@ -26,7 +27,8 @@ import type { GpuInit, GpuReply, GpuRequest } from "./gl-gpu.ts";
 import type { ExitKind } from "./kernel.ts";
 import type { FetchInit } from "./load.ts";
 import type { BootProgress, InstanceStats } from "./instance.ts";
-import type { KernelSnapshot } from "./snapshot.ts";
+import type { MountsSnapshot } from "./mounts.ts";
+import type { KernelSnapshot, RestoreSource, SnapshotSource } from "./snapshot.ts";
 import type { ProfileOptions, ProfileReport } from "./profile.ts";
 
 /**
@@ -54,6 +56,8 @@ export interface WorkerBootSpec {
 	jit?: boolean;
 	/** CreateKernelOptions.aslr: `kw.aslr=1` on the command line. */
 	aslr?: boolean;
+	/** CreateKernelOptions.codeCacheMiB: `kw.cache=` on the command line. */
+	codeCacheMiB?: number;
 	/** CPUs for an SMP kernel (CreateKernelOptions.cpus); the worker starts their threads itself. */
 	cpus?: number;
 	consoleSize?: { cols: number; rows: number };
@@ -70,6 +74,11 @@ export interface WorkerBootSpec {
 	 * its later routes and names as "tunnel-config".
 	 */
 	netTunnel?: NetTunnelConfig;
+	/**
+	 * The net spec's `iroh` transport runs on the owner (stripped from `net` and without secretKeyHex);
+	 * the worker wraps NetStack's backend with createIrohOverlayBackend and bridges streams via "iroh" messages.
+	 */
+	netIroh?: IrohSpec;
 	/** Milliseconds between stats snapshots while running. */
 	statsIntervalMs: number;
 	/** Milliseconds the owner took to load and compile the kernel, when it did (the worker's stats report it). */
@@ -134,16 +143,16 @@ export interface WorkerBootSpec {
 	 */
 	console?: SharedArrayBuffer;
 	/**
-	 * Resume this snapshot instead of booting (CreateKernelOptions.restore);
-	 * its memory is transferred. The worker builds the disks and devices from
-	 * the spec and checks them against it, as inline.
+	 * Resume this snapshot or streaming SnapshotSource instead of booting
+	 * (CreateKernelOptions.restore). A KernelSnapshot transfers its memory;
+	 * a SnapshotSource streams directly into WebAssembly.Memory inside the worker.
 	 */
-	restore?: KernelSnapshot;
+	restore?: RestoreSource;
 	/**
-	 * The vsock connections (`guestPort:hostPort`) the restored kernel keeps:
-	 * those of the host file systems the owner serves again (MountTable.restore()).
+	 * True when `disks`, `distro`, and/or a streaming `restore` were already
+	 * sent in an earlier `"prepare"` message to overlap opening with Wasm compile.
 	 */
-	vsockKeep?: string[];
+	prepared?: boolean;
 	/** Sample guest pcs (CreateKernelOptions.profile); the worker starts the sampler thread itself. */
 	profile?: ProfileOptions;
 }
@@ -164,6 +173,11 @@ export interface WorkerExit {
 
 /** Owner -> worker. */
 export type ToWorker =
+	/**
+	 * Early preparation sent right after worker spawn while the owner compiles Wasm:
+	 * opens OPFS/HTTP/file disks and/or opens a streaming SnapshotSource in parallel.
+	 */
+	| { t: "prepare"; disks?: DiskSpec[]; distro?: DiskSpec; restore?: SnapshotSource }
 	| { t: "boot"; spec: WorkerBootSpec }
 	| { t: "input"; data: Uint8Array | string }
 	| { t: "resize"; cols: number; rows: number }
@@ -209,6 +223,8 @@ export type ToWorker =
 	| { t: "tunnel"; packets: Uint8Array[] }
 	/** netTunnel: the tunnel's address, routes, names and exit node DNS servers, whenever they change. */
 	| { t: "tunnel-config"; config: NetTunnelConfig }
+	/** Stream events and incoming bytes from the owner's IrohHostBridge. */
+	| { t: "iroh"; m: IrohToWorker }
 	/** A kwshm call (shm.ts) for the worker's ShmDevice; answered by "shm-result" with the same rid. */
 	| { t: "shm"; rid: number; call: ShmCall }
 	/** kwserial, the ports' end (the owner's SerialHost) to the kernel's (SerialDevice.receive()), in order. */
@@ -235,7 +251,10 @@ export type ToWorker =
 	/** The owner's hold decision for snapshot `id` (after a successful commit): stop at the snapshot, or go on. */
 	| { t: "snapshot-release"; id: number; stop: boolean }
 	/** The profile so far (KernelHandle.profile()); answered by "profile-result" with the same id. */
-	| { t: "profile"; id: number };
+	| { t: "profile"; id: number }
+	/** Owner's reply to "restore-mounts": vsock connections to keep, or error message. */
+	| { t: "restore-mounts-result"; ok: true; keep: string[] }
+	| { t: "restore-mounts-result"; ok: false; error: string };
 
 /** Worker -> owner. Output, log and progress keep their order relative to "started" and "exit". */
 export type FromWorker =
@@ -288,6 +307,8 @@ export type FromWorker =
 	| { t: "tunnel"; packets: Uint8Array[] }
 	/** netTunnel: the guest set its network up again (a DHCP discover): the owner configures its tunnel address again. */
 	| { t: "tunnel-reset" }
+	/** Guest stream open, write, end, close, and pause requests for the owner's IrohHostBridge. */
+	| { t: "iroh"; m: IrohFromWorker }
 	/** virtio-gpu 3D: a command for the owner's renderer (data transferred), answered by "gpu-reply" when it has a rid. */
 	| { t: "gpu"; req: GpuRequest; rid?: number }
 	/** virtio-gpu 3D: the guest's first 3D use: load the renderer if it is not loaded or loading ("gpu-init" follows). */
@@ -317,6 +338,8 @@ export type FromWorker =
 	 * place on the owner's thread (shm.ts, ShmInPlace).
 	 */
 	| { t: "shm-share"; memory: SharedArrayBuffer; table: SharedArrayBuffer }
+	/** An SMP kernel on more than one CPU: CPU 0's word of pending interrupts is at `irqWord` in its shared memory (SharedOwner.kickThrough()). */
+	| { t: "irq-share"; memory: SharedArrayBuffer; irqWord: number }
 	/** kwshm announced an export's page list (new, or refreshed). */
 	| { t: "shm-attach"; info: ShmInfo }
 	/** kwshm withdrew an export. */
@@ -339,6 +362,14 @@ export type FromWorker =
 	| { t: "snapshot-result"; id: number; ok: false; error: string; commitFailed?: boolean; timedOut?: boolean }
 	/** The answer to "profile" (undefined: no profile option, or the kernel had none). */
 	| { t: "profile-result"; id: number; report?: ProfileReport }
+	/**
+	 * Worker restore containing host file systems (`mounts`): sent AFTER snapshot memory,
+	 * overlays, EOF, and SHA-256 have been verified (before `kw_resume()`). The owner
+	 * validates and restores `mounts` on its thread and replies with `"restore-mounts-result"`.
+	 */
+	| { t: "restore-mounts"; mounts: MountsSnapshot }
+	/** Sent in reply to "abort" once any prepared disks/snapshots have finished closing. */
+	| { t: "abort-ack" }
 	/** Sent after every save in flight has settled, so the worker can be ended at once; with the profile option, its last report. */
 	| { t: "exit"; result: WorkerExit; stats: InstanceStats; disks: DiskState[]; profile?: ProfileReport };
 

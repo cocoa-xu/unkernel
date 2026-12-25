@@ -18,7 +18,9 @@
 //     resolves it. Every name "resolves"; a bad one fails at connect time.
 //     The table keeps the most recently used names. The `lookup` option
 //     replaces all this with a real resolver (connect() sends an address
-//     it did not hand out as is).
+//     it did not hand out as is). A machine snapshot keeps the table
+//     (saveState()), so a restored guest's cached answers mean the same
+//     names, and new names get new addresses.
 //   * There is no connect acknowledgement, so the guest's connect succeeds
 //     at once and a refused or unreachable host shows up as a reset.
 //   * There is no half-close: the guest's FIN is not forwarded (the stream
@@ -45,6 +47,16 @@ export interface WispBackendOptions {
 	 * the server.
 	 */
 	lookup?: (name: string) => Promise<string[]>;
+	/**
+	 * Optional client-side allowlist of `host[:port1|port2]` rules. Each rule
+	 * matches an exact hostname (`example.com`) or a strict subdomain
+	 * (`*.example.com`, rejecting both `example.com` and `evil-example.com`).
+	 * An optional `:port1|port2` suffix restricts the allowed ports for that
+	 * host. When non-empty, bare IP literals and non-matching destinations are
+	 * refused locally before sending a Wisp CONNECT frame and logged as
+	 * `[net] wisp blocked: <host>:<port>`.
+	 */
+	hostRules?: readonly string[];
 }
 
 /** Browsers (window or worker) cannot set WebSocket handshake headers. */
@@ -82,7 +94,78 @@ function packet(type: number, id: number, payload?: Uint8Array): Uint8Array<Arra
 const ip4 = (s: string) => s.split(".").reduce((a, b) => ((a << 8) | Number(b)) >>> 0, 0);
 const isIPv4 = (s: string) => /^\d{1,3}(\.\d{1,3}){3}$/.test(s);
 
+interface HostRule {
+	wildcard: boolean;
+	host: string;
+	ports: ReadonlySet<number> | null;
+}
+
+const isIpLiteral = (s: string): boolean => {
+	const h = s.startsWith("[") && s.endsWith("]") ? s.slice(1, -1) : s;
+	if (h.includes(":")) return true;
+	return /^(?:0x[\da-f]+|\d+)(?:\.(?:0x[\da-f]+|\d+)){0,3}$/i.test(h);
+};
+
+function normalizeHostname(raw: string): string | null {
+	const s = raw.trim().toLowerCase().replace(/\.+$/, "");
+	if (!s || s.startsWith(".") || s.includes("..") || /[\s/:@]/.test(s)) return null;
+	return s;
+}
+
+function parseHostRules(rules: readonly string[] | undefined): HostRule[] | null {
+	if (!rules || rules.length === 0) return null;
+	const out: HostRule[] = [];
+	for (const raw of rules) {
+		const trimmed = raw.trim();
+		if (!trimmed) continue;
+		const colon = trimmed.indexOf(":");
+		const hostPart = (colon >= 0 ? trimmed.slice(0, colon) : trimmed).trim().toLowerCase();
+		const portPart = colon >= 0 ? trimmed.slice(colon + 1).trim() : "";
+		let wildcard = false;
+		let base = hostPart;
+		if (base.startsWith("*.")) {
+			wildcard = true;
+			base = base.slice(2);
+		} else if (base.includes("*")) {
+			continue;
+		}
+		const norm = normalizeHostname(base);
+		if (!norm || norm.includes("*") || isIpLiteral(norm)) continue;
+		let ports: Set<number> | null = null;
+		if (colon >= 0) {
+			if (!portPart) continue;
+			ports = new Set<number>();
+			let ok = true;
+			for (const tok of portPart.split("|")) {
+				if (!/^\d+$/.test(tok)) { ok = false; break; }
+				const p = Number(tok);
+				if (!Number.isInteger(p) || p < 1 || p > 65535) { ok = false; break; }
+				ports.add(p);
+			}
+			if (!ok || ports.size === 0) continue;
+		}
+		out.push({ wildcard, host: norm, ports });
+	}
+	return out;
+}
+
+function hostAllowed(rules: readonly HostRule[], host: string, port: number): boolean {
+	const norm = normalizeHostname(host);
+	if (!norm || isIpLiteral(norm)) return false;
+	for (const r of rules) {
+		if (r.ports && !r.ports.has(port)) continue;
+		if (r.wildcard) {
+			if (norm.length > r.host.length + 1 && norm.endsWith(`.${r.host}`)) return true;
+		} else if (norm === r.host) {
+			return true;
+		}
+	}
+	return false;
+}
+
 interface Stream {
+	host: string;
+	port: number;
 	ev: NetConnectionEvents;
 	/** A UDP stream: one DATA packet per datagram, no credit. */
 	udp: boolean;
@@ -106,6 +189,7 @@ interface Stream {
 export function wispBackend(url: string | readonly string[], opts: WispBackendOptions = {}): WispBackend {
 	const urls = typeof url === "string" ? [url] : [...url];
 	const log = opts.log ?? (() => {});
+	const hostRules = parseHostRules(opts.hostRules);
 	// Node's WebSocket takes { protocols, headers } as its second argument.
 	const wsInit = opts.headers && !isBrowser() ? ({ headers: opts.headers } as unknown as string[]) : undefined;
 	let ws: WebSocket | null = null, ready: Promise<WebSocket> | null = null, failedAt = -Infinity, warned = false;
@@ -184,6 +268,7 @@ export function wispBackend(url: string | readonly string[], opts: WispBackendOp
 		case 0x04: {
 			const r = m.length > 5 ? m[5]! : 0x01;
 			if (r === 0x02) { st.closed(null); break; }
+			if (r === 0x48) log(`[net] wisp blocked: ${st.host}:${st.port}`);
 			const err = new Error(`wisp: ${CLOSE_REASONS[r] ?? `close reason 0x${r.toString(16)}`}`);
 			if (r === 0x44) (err as Error & { code: string }).code = "ECONNREFUSED";
 			if (st.udp && (r === 0x41 || r === 0x48) && !udpWarned) {
@@ -203,7 +288,7 @@ export function wispBackend(url: string | readonly string[], opts: WispBackendOp
 		const name = isIPv4(host) ? ipToName.get(ip4(host)) ?? host : host;
 		if (name !== host) touch(name, ip4(host));
 		const st: Stream = {
-			ev, udp, credit: 0, out: [], outBytes: 0, done: false, scheduled: false, open: false,
+			host: name, port, ev, udp, credit: 0, out: [], outBytes: 0, done: false, scheduled: false, open: false,
 			closed(err) {
 				if (st.done) return;
 				st.done = true;
@@ -232,6 +317,11 @@ export function wispBackend(url: string | readonly string[], opts: WispBackendOp
 				if (st.outBytes < before) ev.onDrain();
 			},
 		};
+		if (hostRules !== null && !hostAllowed(hostRules, name, port)) {
+			log(`[net] wisp blocked: ${name}:${port}`);
+			queueMicrotask(() => st.closed(new Error("wisp: blocked by policy")));
+			return { id, st };
+		}
 		streams.set(id, st);
 		connectWs().then((s) => {
 			if (st.done) return;
@@ -307,6 +397,39 @@ export function wispBackend(url: string | readonly string[], opts: WispBackendOp
 				ipToName.set(ip, name);
 			}
 			return Promise.resolve([`${ip >>> 24}.${(ip >>> 16) & 255}.${(ip >>> 8) & 255}.${ip & 255}`]);
+		},
+		/** The fake addresses handed out (name, address; in order of last use, oldest first) and the next one's index. */
+		saveState() {
+			return { wisp: 1, next: nextFake, names: [...nameToIp] };
+		},
+		/**
+		 * A snapshot's map (restore, before the guest runs): replaces this one's.
+		 * Only what lookup() could have handed out is taken: a next index within
+		 * the range (else the state is ignored), and entries whose address is
+		 * one of those before it, each name and each address once. A table at
+		 * the end of the range holds every address (lookup() then reuses the
+		 * least recently used one), so one with fewer is ignored too.
+		 */
+		restoreState(s) {
+			const next = s.next as number;
+			if (s.wisp !== 1 || !Array.isArray(s.names) || !Number.isInteger(next) || next < 1 || next > FAKE_SIZE) return;
+			const names = new Map<string, number>(), ips = new Map<number, string>();
+			for (const e of s.names as unknown[]) {
+				if (names.size >= next - 1) break;
+				if (!Array.isArray(e) || typeof e[0] !== "string" || !Number.isInteger(e[1])) continue;
+				const ip = e[1] as number;
+				if (ip <= FAKE_BASE || ip >= FAKE_BASE + next || names.has(e[0]) || ips.has(ip)) continue;
+				names.set(e[0], ip);
+				ips.set(ip, e[0]);
+			}
+			if (next === FAKE_SIZE && names.size < FAKE_SIZE - 1) return;
+			nameToIp.clear();
+			ipToName.clear();
+			for (const [name, ip] of names) {
+				nameToIp.set(name, ip);
+				ipToName.set(ip, name);
+			}
+			nextFake = next;
 		},
 		/** Drop the WebSocket (and with it every stream), or abandon a handshake in progress. */
 		close() {

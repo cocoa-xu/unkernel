@@ -45,6 +45,10 @@ pub fn build(b: *std.Build) void {
     const jit_threshold = b.option(u32, "kwemu-jit-threshold", "kwemu: retired instructions in a block before it is compiled (default: 131072)") orelse 1 << 17;
     const jit_grow = b.option(u32, "kwemu-jit-grow", "kwemu: exits from a region towards a compiled block before it joins the region (default: 32768 per KiB of the region's module; 0 = never)") orelse 32768;
     const jit_chain_grow_shift = b.option(u32, "kwemu-jit-chain-grow-shift", "kwemu: exits that stay in compiled code count 2^-N towards region growth (default 0)") orelse 0;
+    const max_block = b.option(u32, "kwemu-max-block", "kwemu: max A64 instructions per decoded block (16..64; default: 64)") orelse 64;
+    if (max_block < 16 or max_block > 64) {
+        std.debug.panic("kwemu-max-block must be in 16..64, got {d}", .{max_block});
+    }
     // wasm atomics in the wasm64 objects, so that a kernel linked with
     // --shared-memory (wasm-ld refuses objects without atomics and bulk
     // memory) can include kwemu. With them (core.smp) exclusives and LSE atomics
@@ -60,8 +64,8 @@ pub fn build(b: *std.Build) void {
     const a64_fuzz = b.option(u32, "kwemu-a64-fuzz", "kwemu: programs in the A64 tier-vs-reference block fuzz of zig build test (default: 0 = 300)") orelse 0;
     const a64_fuzz_seed = b.option(u64, "kwemu-a64-fuzz-seed", "kwemu: first seed of the A64 block fuzz (default: 1)") orelse 1;
     const cache_grow_after = b.option(u32, "kwemu-cache-grow-after", "kwemu, for tests: caches that can grow do so after this many compiles, whatever they dropped (default: 0 = never)") orelse 0;
-    const kw_opts_mod = kwOptions(b, stats, jit, jit_threshold, jit_grow, jit_chain_grow_shift, cache_grow_after, a64_ref, a64_fuzz, a64_fuzz_seed);
-    const kw_opts_jit_mod = if (jit) kw_opts_mod else kwOptions(b, stats, true, jit_threshold, jit_grow, jit_chain_grow_shift, cache_grow_after, a64_ref, a64_fuzz, a64_fuzz_seed);
+    const kw_opts_mod = kwOptions(b, stats, jit, jit_threshold, jit_grow, jit_chain_grow_shift, cache_grow_after, max_block, a64_ref, a64_fuzz, a64_fuzz_seed);
+    const kw_opts_jit_mod = if (jit) kw_opts_mod else kwOptions(b, stats, true, jit_threshold, jit_grow, jit_chain_grow_shift, cache_grow_after, max_block, a64_ref, a64_fuzz, a64_fuzz_seed);
     const wasm64 = b.resolveTargetQuery(.{
         .cpu_arch = .wasm64,
         .os_tag = .freestanding,
@@ -264,7 +268,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&a64_e2e.step);
 }
 
-fn kwOptions(b: *std.Build, stats: bool, jit: bool, jit_threshold: u32, jit_grow: u32, jit_chain_grow_shift: u32, cache_grow_after: u32, a64_ref: bool, a64_fuzz: u32, a64_fuzz_seed: u64) *std.Build.Module {
+fn kwOptions(b: *std.Build, stats: bool, jit: bool, jit_threshold: u32, jit_grow: u32, jit_chain_grow_shift: u32, cache_grow_after: u32, max_block: u32, a64_ref: bool, a64_fuzz: u32, a64_fuzz_seed: u64) *std.Build.Module {
     const o = b.addOptions();
     o.addOption(bool, "a64_ref", a64_ref);
     o.addOption(u32, "a64_fuzz", a64_fuzz);
@@ -275,6 +279,7 @@ fn kwOptions(b: *std.Build, stats: bool, jit: bool, jit_threshold: u32, jit_grow
     o.addOption(u32, "jit_grow", jit_grow);
     o.addOption(u32, "cache_grow_after", cache_grow_after);
     o.addOption(u32, "jit_chain_grow_shift", jit_chain_grow_shift);
+    o.addOption(u32, "max_block", max_block);
     return o.createModule();
 }
 

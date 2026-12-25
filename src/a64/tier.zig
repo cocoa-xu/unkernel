@@ -31,7 +31,10 @@ const Cpu = kwemu.Cpu;
 const Block = kwemu.Block;
 const Regs = c.Regs;
 
-pub const max_block = 64;
+pub const max_block: comptime_int = @import("kwemu_options").max_block;
+comptime {
+    std.debug.assert(max_block >= 16 and max_block <= 64);
+}
 const page_mask: u64 = 0xfff;
 
 // ---- block hooks (kwemu.Cpu.lookupIn) ------------------------------------------
@@ -39,7 +42,7 @@ const page_mask: u64 = 0xfff;
 /// The hooks kwemu's block cache calls for A64 blocks.
 pub const Blocks = struct {
     /// Ops, a trailing goto, and the raw words (4 per slot).
-    pub const max_slots = max_block + 1 + max_block / 4;
+    pub const max_slots = max_block + 1 + (max_block + 3) / 4;
     pub const LookupError = core.Error || error{Misaligned};
 
     pub inline fn check(pc: u64) LookupError!void {

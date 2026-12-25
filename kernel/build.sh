@@ -97,6 +97,8 @@
 #                  Default 1
 #   KWEMU_STATS=1  build the UP library with -Dkwemu-stats into vendor/build/kwemu-stats
 #                  (what `stats` sets; ignored with KWEMU=)
+#   KWEMU_MAX_BLOCK=n  max A64 instructions per decoded block (16..64, passed as
+#                  -Dkwemu-max-block=n; ignored with KWEMU=). Default: build.zig (64)
 #   JOBS=n         parallelism (default: nproc)
 #   KSRC=dir       kernel source tree, e.g. a git worktree (default: vendor/src/linux-wasm-kernel)
 #   KOUT=dir       UP kernel build output (default: vendor/build/kernel)
@@ -262,6 +264,9 @@ kwemu_obj() {
 		prefix="$build/kwemu-stats"
 		flags=(-Dkwemu-stats=true)
 	fi
+	if [ -n "${KWEMU_MAX_BLOCK:-}" ]; then
+		flags+=("-Dkwemu-max-block=$KWEMU_MAX_BLOCK")
+	fi
 	if [ "$k" = none ]; then
 		echo ""
 		return
@@ -308,7 +313,7 @@ kernel_stamps() {
 			git -C "$ksrc" --no-optional-locks diff --binary HEAD
 			(cd "$ksrc" && git --no-optional-locks ls-files -z -o --exclude-standard | xargs -0r sha256sum)
 			digest_files "$root" src include build.zig build.zig.zon kernel/patches/llvm kernel/tools/fake-llvm
-			echo "zig $("$zig" version 2>/dev/null || echo "$ZIG_VERSION") jit ${KWEMU_JIT:-1} stats ${KWEMU_STATS:-0}"
+			echo "zig $("$zig" version 2>/dev/null || echo "$ZIG_VERSION") jit ${KWEMU_JIT:-1} stats ${KWEMU_STATS:-0}${KWEMU_MAX_BLOCK:+ max_block $KWEMU_MAX_BLOCK}"
 		} | sha256sum | cut -c1-12
 	)"
 	when="$({

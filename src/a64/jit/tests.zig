@@ -1729,10 +1729,12 @@ test "a64 jit: a ring that drops code nobody runs again does not grow the caches
 
 test "a64 jit: growing the caches between any two slices of a run changes nothing" {
     if (forced_growth) return error.SkipZigTest;
+    const per_iter: usize = 304 + 19 * (chain_adds + 1);
+    const iters: u16 = @intCast((8 * 777) / per_iter + 1);
     for (1..9) |grow_at| {
         var ms: [2]Machine = .{ try growingMachine(2 << 20), try Machine.init(t.allocator) };
         defer for (&ms) |*m| m.deinit();
-        for (&ms) |*m| chainProgram(m, 6);
+        for (&ms) |*m| chainProgram(m, iters);
         var slice: usize = 0;
         while (true) : (slice += 1) {
             if (slice == grow_at) ms[0].cpu.grow();
@@ -1745,7 +1747,7 @@ test "a64 jit: growing the caches between any two slices of a run changes nothin
         }
         try t.expect(slice >= grow_at);
         try t.expectEqual(kwemu.cpu_size_max, ms[0].cpu.cache_size);
-        try t.expectEqual(@as(u64, 6 * 19 * chain_adds), ms[0].regs.x[3]);
+        try t.expectEqual(@as(u64, @as(u64, iters) * 19 * chain_adds), ms[0].regs.x[3]);
         if (jc.enabled) try t.expect(jitStats(&ms[0]).compiles > 0);
     }
 }
@@ -2968,6 +2970,21 @@ test "a64 jit: scalar FP chains from loads through arithmetic and FMA to stores 
     var ms: [2]Machine = .{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
     defer for (&ms) |*m| m.deinit();
     var levels = [3]bool{ false, false, false };
+    const Seen = struct {
+        var cpu: ?*Cpu = null;
+        var out: *[3]bool = undefined;
+        fn onCompile(_: u32) void {
+            if (jc.enabled) {
+                if (cpu) |p| out[p.priv.jit.fp_emit_level] = true;
+            }
+        }
+    };
+    Seen.out = &levels;
+    hook.call = Seen.onCompile;
+    defer {
+        hook.call = null;
+        Seen.cpu = null;
+    }
     var prng = std.Random.DefaultPrng.init(0x5eed);
     const r = prng.random();
     for (0..600) |round| {
@@ -2979,6 +2996,7 @@ test "a64 jit: scalar FP chains from loads through arithmetic and FMA to stores 
             m.mapData(0x40000, 1);
             m.code(0x10000, &prog);
         };
+        Seen.cpu = ms[0].cpu;
         // Mostly random normal numbers (the hot paths), else edge values.
         var d: [5]u64 = undefined;
         var s: [4]u32 = undefined;

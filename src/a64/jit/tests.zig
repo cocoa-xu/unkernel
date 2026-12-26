@@ -4526,3 +4526,183 @@ test "a64 jit: branch hints shift slot_patches, grow_patch, and op_patch offsets
         }
     }
 }
+
+test "a64 jit: hostReset preserves compiled block heat and forces safe re-decode" {
+    const add_x0_1: u32 = 0x9100_0400; // add x0, x0, #1
+    const add_x0_5: u32 = 0x9100_1400; // add x0, x0, #5
+    const add_x0_7: u32 = 0x9100_1c00; // add x0, x0, #7
+    const add_x0_9: u32 = 0x9100_2400; // add x0, x0, #9
+    const subs_x1_1: u32 = 0xf100_0421; // subs x1, x1, #1
+    const bne_back: u32 = 0x54ff_ffe1; // b.ne -4
+    const pc_hot: u64 = 0x10000;
+    const pc_cold: u64 = 0x20000;
+    const pc_remap: u64 = 0x30000;
+    const pc_loop: u64 = 0x40000;
+
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    m.code(pc_hot, &.{ add_x0_1, svc });
+    m.code(pc_cold, &.{ add_x0_1, svc });
+    m.code(pc_remap, &.{ add_x0_7, svc });
+    m.code(pc_loop, &.{ subs_x1_1, bne_back, svc });
+
+    if (!jc.enabled) {
+        m.regs.x[0] = 0;
+        m.regs.pc = pc_hot;
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+        try t.expectEqual(@as(u64, 1), m.regs.x[0]);
+        kwemu.hostReset(m.cpu);
+        try t.expectEqual(@as(?u32, null), findDecodedBlock(m.cpu, pc_hot));
+        m.regs.x[0] = 0;
+        m.regs.pc = pc_hot;
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+        try t.expectEqual(@as(u64, 1), m.regs.x[0]);
+        return;
+    }
+
+    const st = &m.cpu.priv.jit;
+    const entries = jc.pool(m.cpu);
+    const bs = m.cpu.blocks();
+
+    // Decode all four blocks under a high threshold so none compile yet.
+    st.threshold = 131072;
+    for ([_]u64{ pc_hot, pc_cold, pc_remap }) |pc| {
+        m.regs.x[0] = 0;
+        m.regs.pc = pc;
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+    }
+    m.regs.x[1] = 1;
+    m.regs.pc = pc_loop;
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+
+    const idx_hot = findDecodedBlock(m.cpu, pc_hot) orelse return error.TestUnexpectedResult;
+    const idx_cold = findDecodedBlock(m.cpu, pc_cold) orelse return error.TestUnexpectedResult;
+    const idx_remap = findDecodedBlock(m.cpu, pc_remap) orelse return error.TestUnexpectedResult;
+    const idx_loop = findDecodedBlock(m.cpu, pc_loop) orelse return error.TestUnexpectedResult;
+    const orig_host_hot = bs[idx_hot].host;
+    const orig_host_remap = bs[idx_remap].host;
+    const orig_host_loop = bs[idx_loop].host;
+
+    // 1) hostReset() directly: synthetically mark hot/remap/loop as compiled
+    //    (keeping the strict test host's slot table untouched) and cold as counting.
+    bs[idx_hot].jx.st = jc.compiled | jc.ref_bit | 0;
+    bs[idx_hot].jx.hits = 42;
+    bs[idx_remap].jx.st = jc.compiled | 1;
+    bs[idx_remap].jx.hits = 13;
+    bs[idx_loop].jx.st = jc.compiled | 2;
+    bs[idx_cold].jx.hits = 7;
+    entries[0].owner = idx_hot + 1;
+    entries[0].members[0] = idx_hot + 1;
+    st.live = 1;
+
+    kwemu.hostReset(m.cpu);
+    // Test host is eager (askHost sets threshold = 1 -> warm_seed = max(1, 1 >> shift) = 1).
+    try t.expectEqual(@as(u32, 0), st.live);
+    try t.expectEqual(@as(u32, 0), entries[0].owner);
+    try t.expectEqual(@as(u32, 0), entries[0].members[0]);
+    try t.expectEqual(@as(u64, 0), m.cpu.priv.ops_used);
+    try t.expectEqual(m.cpu.priv.nursery, m.cpu.priv.ten_head);
+    try t.expectEqual(m.cpu.priv.nursery, m.cpu.priv.ten_tail);
+    for ([_]struct { idx: u32, pc: u64, host: u64 }{
+        .{ .idx = idx_hot, .pc = pc_hot, .host = orig_host_hot },
+        .{ .idx = idx_remap, .pc = pc_remap, .host = orig_host_remap },
+        .{ .idx = idx_loop, .pc = pc_loop, .host = orig_host_loop },
+    }) |item| {
+        const blk = &bs[item.idx];
+        try t.expectEqual(item.pc, blk.pc);
+        try t.expectEqual(item.host, blk.host);
+        try t.expectEqual(kwemu.op_gone, blk.op);
+        try t.expectEqual(kwemu.no_tgen, blk.tgen);
+        try t.expectEqual(@as(u32, 1), blk.jx.st);
+        try t.expectEqual(@as(u32, 0), blk.jx.hits);
+    }
+    // Cold/counting block was wiped completely.
+    try t.expectEqual(std.math.maxInt(u64), bs[idx_cold].pc);
+    try t.expectEqual(kwemu.op_gone, bs[idx_cold].op);
+    try t.expectEqual(kwemu.no_tgen, bs[idx_cold].tgen);
+    try t.expectEqual(jc.never, bs[idx_cold].jx.st);
+    try t.expectEqual(@as(u32, 0), bs[idx_cold].jx.hits);
+
+    // 2) Production threshold (131072) with seed_shift = 3 (warm_seed = 16384):
+    //    cold block wiped, compiled blocks seeded at 16384, nursery reset safe,
+    //    op_gone forces safe re-decode of modified instructions, and host change
+    //    discards preserved heat.
+    st.threshold = 131072;
+    m.regs.x[0] = 0;
+    m.regs.pc = pc_cold;
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+    try t.expect(findDecodedBlock(m.cpu, pc_cold) != null);
+
+    bs[idx_hot].jx.st = jc.compiled | 0;
+    bs[idx_remap].jx.st = jc.compiled | 1;
+    jc.seedCompiledHeat(m.cpu, 3);
+
+    try t.expectEqual(@as(?u32, null), findDecodedBlock(m.cpu, pc_cold));
+    try t.expectEqual(@as(u32, 16384), bs[idx_hot].jx.st);
+    try t.expectEqual(kwemu.op_gone, bs[idx_hot].op);
+    try t.expectEqual(kwemu.no_tgen, bs[idx_hot].tgen);
+    try t.expectEqual(@as(u32, 16384), bs[idx_remap].jx.st);
+
+    // resetNursery must tolerate op_gone blocks with warm_seed untouched.
+    m.cpu.resetNursery();
+    try t.expectEqual(pc_hot, bs[idx_hot].pc);
+    try t.expectEqual(kwemu.op_gone, bs[idx_hot].op);
+    try t.expectEqual(@as(u32, 16384), bs[idx_hot].jx.st);
+
+    // Rewrite guest code at pc_hot without any TLB flush: op_gone + no_tgen
+    // must force full re-decode, run the new instruction, and resume countdown
+    // from warm_seed (16384 - 2 = 16382), not full threshold (131072).
+    const patched = [_]u32{ add_x0_5, svc };
+    @memcpy(m.at(pc_hot)[0..8], std.mem.sliceAsBytes(&patched));
+    m.regs.x[0] = 0;
+    m.regs.pc = pc_hot;
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+    try t.expectEqual(@as(u64, 5), m.regs.x[0]);
+    try t.expect(bs[idx_hot].op != kwemu.op_gone);
+    try t.expect(bs[idx_hot].tgen != kwemu.no_tgen);
+    try t.expectEqual(@as(u32, 16384 - 2), bs[idx_hot].jx.st);
+
+    // Remap pc_remap to a new physical frame (different host): heat must NOT
+    // carry across a changed host address; countdown starts from full threshold.
+    m.code(pc_remap, &.{ add_x0_9, svc });
+    m.regs.x[0] = 0;
+    m.regs.pc = pc_remap;
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+    try t.expectEqual(@as(u64, 9), m.regs.x[0]);
+    try t.expect(bs[idx_remap].host != orig_host_remap);
+    try t.expectEqual(@as(u32, 131072 - 2), bs[idx_remap].jx.st);
+
+    // 3) Re-compilation on shortened countdown with seed_shift = 4 (warm_seed = 8192):
+    //    20,000 instructions (< 131072, > 8192) must trigger compilation.
+    m.regs.x[1] = 1;
+    m.regs.pc = pc_loop;
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+    const idx_loop2 = findDecodedBlock(m.cpu, pc_loop) orelse return error.TestUnexpectedResult;
+    bs[idx_loop2].jx.st = jc.compiled | 2;
+    jc.seedCompiledHeat(m.cpu, 4);
+    try t.expectEqual(@as(u32, 8192), bs[idx_loop2].jx.st);
+    try t.expectEqual(kwemu.op_gone, bs[idx_loop2].op);
+
+    const compiles_before = st.compiles;
+    m.regs.x[1] = 10000; // 20,000 loop insns + svc
+    m.regs.pc = pc_loop;
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(1 << 20));
+    try t.expectEqual(@as(u64, 0), m.regs.x[1]);
+    try t.expect(st.compiles > compiles_before);
+    try t.expect(bs[idx_loop2].jx.st >= jc.compiled);
+
+    // 4) threshold == never (JIT disabled on new host) wipes all blocks cleanly.
+    //    Free real compiled slots first so the strict test host stays clean.
+    m.cpu.resetCache();
+    st.threshold = jc.never;
+    bs[idx_hot].pc = pc_hot;
+    bs[idx_hot].host = orig_host_hot;
+    bs[idx_hot].jx.st = jc.compiled | 0;
+    jc.seedCompiledHeat(m.cpu, 3);
+    try t.expectEqual(std.math.maxInt(u64), bs[idx_hot].pc);
+    try t.expectEqual(kwemu.op_gone, bs[idx_hot].op);
+    try t.expectEqual(kwemu.no_tgen, bs[idx_hot].tgen);
+    try t.expectEqual(jc.never, bs[idx_hot].jx.st);
+
+    st.threshold = 1;
+}

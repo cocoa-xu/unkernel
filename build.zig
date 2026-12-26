@@ -49,6 +49,7 @@ pub fn build(b: *std.Build) void {
     if (max_block < 16 or max_block > 64) {
         std.debug.panic("kwemu-max-block must be in 16..64, got {d}", .{max_block});
     }
+    const snap_heat_shift = b.option(u5, "snap-heat-shift", "kwemu: right-shift of jit_threshold for hot-block countdown preserved across hostReset (default: 3)") orelse 3;
     // wasm atomics in the wasm64 objects, so that a kernel linked with
     // --shared-memory (wasm-ld refuses objects without atomics and bulk
     // memory) can include kwemu. With them (core.smp) exclusives and LSE atomics
@@ -64,8 +65,8 @@ pub fn build(b: *std.Build) void {
     const a64_fuzz = b.option(u32, "kwemu-a64-fuzz", "kwemu: programs in the A64 tier-vs-reference block fuzz of zig build test (default: 0 = 300)") orelse 0;
     const a64_fuzz_seed = b.option(u64, "kwemu-a64-fuzz-seed", "kwemu: first seed of the A64 block fuzz (default: 1)") orelse 1;
     const cache_grow_after = b.option(u32, "kwemu-cache-grow-after", "kwemu, for tests: caches that can grow do so after this many compiles, whatever they dropped (default: 0 = never)") orelse 0;
-    const kw_opts_mod = kwOptions(b, stats, jit, jit_threshold, jit_grow, jit_chain_grow_shift, cache_grow_after, max_block, a64_ref, a64_fuzz, a64_fuzz_seed);
-    const kw_opts_jit_mod = if (jit) kw_opts_mod else kwOptions(b, stats, true, jit_threshold, jit_grow, jit_chain_grow_shift, cache_grow_after, max_block, a64_ref, a64_fuzz, a64_fuzz_seed);
+    const kw_opts_mod = kwOptions(b, stats, jit, jit_threshold, jit_grow, jit_chain_grow_shift, cache_grow_after, max_block, snap_heat_shift, a64_ref, a64_fuzz, a64_fuzz_seed);
+    const kw_opts_jit_mod = if (jit) kw_opts_mod else kwOptions(b, stats, true, jit_threshold, jit_grow, jit_chain_grow_shift, cache_grow_after, max_block, snap_heat_shift, a64_ref, a64_fuzz, a64_fuzz_seed);
     const wasm64 = b.resolveTargetQuery(.{
         .cpu_arch = .wasm64,
         .os_tag = .freestanding,
@@ -268,7 +269,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&a64_e2e.step);
 }
 
-fn kwOptions(b: *std.Build, stats: bool, jit: bool, jit_threshold: u32, jit_grow: u32, jit_chain_grow_shift: u32, cache_grow_after: u32, max_block: u32, a64_ref: bool, a64_fuzz: u32, a64_fuzz_seed: u64) *std.Build.Module {
+fn kwOptions(b: *std.Build, stats: bool, jit: bool, jit_threshold: u32, jit_grow: u32, jit_chain_grow_shift: u32, cache_grow_after: u32, max_block: u32, snap_heat_shift: u5, a64_ref: bool, a64_fuzz: u32, a64_fuzz_seed: u64) *std.Build.Module {
     const o = b.addOptions();
     o.addOption(bool, "a64_ref", a64_ref);
     o.addOption(u32, "a64_fuzz", a64_fuzz);
@@ -280,6 +281,7 @@ fn kwOptions(b: *std.Build, stats: bool, jit: bool, jit_threshold: u32, jit_grow
     o.addOption(u32, "cache_grow_after", cache_grow_after);
     o.addOption(u32, "jit_chain_grow_shift", jit_chain_grow_shift);
     o.addOption(u32, "max_block", max_block);
+    o.addOption(u5, "snap_heat_shift", snap_heat_shift);
     return o.createModule();
 }
 

@@ -160,6 +160,9 @@ pub const cap_wide_mul: u32 = 1024;
 /// grows along them only after 2^chain_grow_shift times as many exits as
 /// along exits through `run` (each grow compiles the region again).
 pub const chain_grow_shift = options.jit_chain_grow_shift;
+/// Snapshot-preserved hot-block countdown shift (`hostReset`): previously
+/// compiled blocks re-seed at `@max(1, threshold >> snap_heat_shift)`.
+pub const snap_heat_shift: u5 = options.snap_heat_shift;
 /// v2 without tail calls: member transfers nested deeper than this leave
 /// to `run` instead (a module global counts them).
 pub const v2_depth = 64;
@@ -618,6 +621,56 @@ pub fn forgetHost(cpu: *Cpu) void {
     askHost(cpu);
     st.xfer_log_n = xfer_log_cap + 1;
     clearXfer(cpu);
+}
+
+/// kw_host_reset with snapshot heat preservation: the host that compiled
+/// the slots is gone. Forget every slot without kw_host_jit_free, ask the
+/// new host, and re-seed previously compiled blocks at `threshold >>
+/// seed_shift` with `op_gone` / `no_tgen` so they safely re-decode on next
+/// use while cold and still-counting blocks are wiped.
+pub fn forgetHostPreserveHeat(cpu: *Cpu, seed_shift: u5) void {
+    const st = &cpu.priv.jit;
+    // Volatile stores: no memset import in the wasm object.
+    const entries: []volatile PoolEntry = pool(cpu);
+    for (entries) |*e| {
+        e.owner = 0;
+        for (0..max_members) |j| e.members[j] = 0;
+    }
+    st.live = 0;
+    st.fp_again = 0;
+    st.fp_flag = 0;
+    st.iv_flag = 0;
+    st.span_flag = 0;
+    st.fill_key = 0;
+    askHost(cpu);
+    st.xfer_log_n = xfer_log_cap + 1;
+    clearXfer(cpu);
+    seedCompiledHeat(cpu, seed_shift);
+}
+
+/// Re-seed previously compiled blocks at `@max(1, threshold >> seed_shift)`
+/// with `op_gone` and `no_tgen` (forcing full re-decode on next use), and
+/// wipe all other blocks. When `threshold == never` (or `>= compiled`),
+/// every block is wiped.
+pub fn seedCompiledHeat(cpu: *Cpu, seed_shift: u5) void {
+    const st = &cpu.priv.jit;
+    const keep = st.threshold != never and st.threshold < compiled;
+    const warm_seed: u32 = if (keep) @max(@as(u32, 1), st.threshold >> seed_shift) else never;
+    const bs: []volatile Block = cpu.blocks();
+    for (bs) |*b| {
+        if (keep and b.pc != std.math.maxInt(u64) and b.jx.st >= compiled) {
+            b.op = kwemu.op_gone;
+            b.tgen = kwemu.no_tgen;
+            b.jx.st = warm_seed;
+            b.jx.hits = 0;
+        } else {
+            b.pc = std.math.maxInt(u64);
+            b.op = kwemu.op_gone;
+            b.tgen = kwemu.no_tgen;
+            b.jx.st = never;
+            b.jx.hits = 0;
+        }
+    }
 }
 
 pub inline fn xferSet(pc: u64) usize {

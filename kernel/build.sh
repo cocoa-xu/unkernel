@@ -267,6 +267,9 @@ kwemu_obj() {
 	if [ -n "${KWEMU_MAX_BLOCK:-}" ]; then
 		flags+=("-Dkwemu-max-block=$KWEMU_MAX_BLOCK")
 	fi
+	if [ -n "${KWEMU_SNAP_HEAT_SHIFT:-}" ]; then
+		flags+=("-Dsnap-heat-shift=$KWEMU_SNAP_HEAT_SHIFT")
+	fi
 	if [ "$k" = none ]; then
 		echo ""
 		return
@@ -313,7 +316,7 @@ kernel_stamps() {
 			git -C "$ksrc" --no-optional-locks diff --binary HEAD
 			(cd "$ksrc" && git --no-optional-locks ls-files -z -o --exclude-standard | xargs -0r sha256sum)
 			digest_files "$root" src include build.zig build.zig.zon kernel/patches/llvm kernel/tools/fake-llvm
-			echo "zig $("$zig" version 2>/dev/null || echo "$ZIG_VERSION") jit ${KWEMU_JIT:-1} stats ${KWEMU_STATS:-0}${KWEMU_MAX_BLOCK:+ max_block $KWEMU_MAX_BLOCK}"
+			echo "zig $("$zig" version 2>/dev/null || echo "$ZIG_VERSION") jit ${KWEMU_JIT:-1} stats ${KWEMU_STATS:-0}${KWEMU_MAX_BLOCK:+ max_block $KWEMU_MAX_BLOCK}${KWEMU_SNAP_HEAT_SHIFT:+ snap_heat_shift $KWEMU_SNAP_HEAT_SHIFT}"
 		} | sha256sum | cut -c1-12
 	)"
 	when="$({

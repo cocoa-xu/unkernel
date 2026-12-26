@@ -202,7 +202,7 @@ pub const op_gone: u32 = std.math.maxInt(u32);
 /// page (`markChunks`).
 pub const nmarks = 4096;
 pub const mark_ways = 8;
-const no_tgen = std.math.maxInt(u64);
+pub const no_tgen = std.math.maxInt(u64);
 
 const a64_state = @import("../a64/state.zig");
 const a64_tier = @import("../a64/tier.zig");
@@ -1617,10 +1617,22 @@ pub fn clearReservation(cpu: *Cpu) void {
 
 /// kw_host_reset: the memory now belongs to a new module instance, whose
 /// table holds the stubs again. Forget compiled code without freeing it,
-/// ask the new host for its JIT, then drop every decoded block.
+/// ask the new host for its JIT, drop every decoded op, and preserve a
+/// shortened countdown (`threshold >> snap_heat_shift`) for previously
+/// compiled blocks so hot code recompiles quickly after snapshot restore.
 pub fn hostReset(cpu: *Cpu) void {
-    if (jc.enabled) jc.forgetHost(cpu);
-    cpu.resetCache();
+    if (jc.enabled) {
+        count(cpu, "resets", 1);
+        if (stats_on) for (cpu.blocks()) |*b| a64_tier.axLost(cpu, b, true);
+        jc.forgetHostPreserveHeat(cpu, jc.snap_heat_shift);
+        cpu.clearDropped();
+        cpu.clearMarks();
+        cpu.priv.ops_used = 0;
+        cpu.priv.ten_head = cpu.priv.nursery;
+        cpu.priv.ten_tail = cpu.priv.nursery;
+    } else {
+        cpu.resetCache();
+    }
 }
 
 /// -Dkwemu-stats with the JIT only (not part of the ABI): the struct kw_cpu
